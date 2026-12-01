@@ -25,6 +25,9 @@
 
 namespace cruth {
 
+// Most UDIM tiles an unwrap makes, a project keeps and a bake writes (the C API's limit too).
+constexpr int kMaxUvTiles = 4;
+
 struct UVSet {
     std::vector<Vec2> uvs;
     std::vector<Index> corner_uv;   // parallel to Mesh::face_indices()
