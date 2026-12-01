@@ -1,0 +1,48 @@
+# A session with every part a .cruth project keeps, replayed by `cruth-cli
+# sculpt` from the output directory on a unit quad sphere: two multires
+# levels sculpted at two levels, a mask, seams and an unwrap, a guide stroke
+# and a retopology cage with Mirror X on and a quad-pen tap pending.
+# SPDX-License-Identifier: MIT
+subdivide 2
+brush standard radius 0.3 strength 1
+stroke
+p -0.4 0.92 0.0
+p 0.0 1.0 0.0
+p 0.4 0.92 0.0
+end
+level 1
+lock-base on
+brush clay radius 0.3 strength 0.8
+stroke
+p 0.92 -0.3 0.2
+p 0.92 0.3 0.2
+end
+brush mask radius 0.4 strength 1
+stroke
+p 0.0 0.0 1.0
+p 0.0 0.4 0.9
+end
+
+seam
+p 1 0 0
+p 0 0 1
+p -1 0 0
+p 0 0 -1
+p 1 0 0
+end
+unwrap 256
+
+guide
+p 0.0 1.0 0.0
+p 0.5 0.8 0.1
+p 0.8 0.5 0.2
+end
+
+retopo-begin
+tap 0.2 0.2 0.96
+tap 0.5 0.2 0.84
+tap 0.5 0.5 0.71
+tap 0.2 0.5 0.84
+tap 0.2 0.8 0.56
+mirror on
+save-project session.cruth

@@ -12,6 +12,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@
 #include "cruth/mesh_io.hpp"
 #include "cruth/primitives.hpp"
 #include "cruth/print_check.hpp"
+#include "cruth/project.hpp"
 #include "cruth/quad_remesh.hpp"
 #include "cruth/retopo.hpp"
 #include "cruth/subdivide.hpp"
@@ -40,7 +42,9 @@ int usage() {
         "  new <sphere|cube|plane> <out> [--levels N] [--size S] [--divisions N]\n"
         "                                                        create a base mesh; a cube with --divisions\n"
         "                                                        has N x N quads per side\n"
-        "  info <in>                                             counts and bounds\n"
+        "  info <in>                                             counts and bounds; for a .cruth project:\n"
+        "                                                        levels, vertices per level, mask, seams, UVs,\n"
+        "                                                        guides and cage\n"
         "  check <in> [--json]                                   3D-print check (exit 2 if not printable)\n"
         "  repair <in> <out>                                     weld, fix winding, fill holes\n"
         "  subdivide <in> <out> [--levels N]                     Catmull-Clark\n"
@@ -55,7 +59,11 @@ int usage() {
         "                                                        maps: normal,object_normal,height,vdm,ao\n"
         "                                                        writes <prefix>_<map>.<1001+tile>.<ext>\n"
         "  convert <in> <out>                                    OBJ / STL / PLY by extension\n"
-        "  sculpt <in> <script> <out>                            replay a stroke script\n"
+        "                                                        (wherever a mesh is read, a .cruth project\n"
+        "                                                        gives its current level)\n"
+        "  sculpt <in> <script> <out>                            replay a stroke script; <in> or <out> may be\n"
+        "                                                        a .cruth project (all levels, mask, seams, UVs,\n"
+        "                                                        guides and cage)\n"
         "  version\n"
         "\n"
         "stroke script lines:\n"
@@ -94,6 +102,7 @@ int usage() {
         "  unwrap [R] [tiles T] [angle A] [padding P]  UVs for level 0 with the painted seams\n"
         "  bake DIR NAME [size N] [maps LIST] [ao-samples N]  bake the finest level onto level 0\n"
         "                    and write DIR/NAME.obj + maps (default size 1024, maps normal,height,ao)\n"
+        "  save-project PATH write the session (document, guides, cage) as a .cruth project\n"
         "brush types: standard clay inflate smooth flatten pinch crease grab mask\n",
         stderr);
     return 64;
@@ -152,7 +161,46 @@ bool flag(std::vector<std::string>& args, const std::string& name) {
     return false;
 }
 
-Result<Mesh> load(const std::string& path) { return load_mesh(path); }
+// A mesh file, or a project's current level.
+Result<Mesh> load(const std::string& path) {
+    if (!is_project_path(path)) return load_mesh(path);
+    auto doc = Document::load(path);
+    if (!doc) return doc.error();
+    return doc.value()->mesh();
+}
+
+int project_info(const std::string& path) {
+    auto loaded = load_project(path);
+    if (!loaded) return fail(loaded.error().message);
+    const ProjectSnapshot& p = loaded.value();
+    const Document::Capture& d = p.document;
+    std::printf("project: %d levels, at level %d, base %s\n", d.stack->level_count(), d.level,
+                d.base_locked ? "locked" : "unlocked");
+    for (int k = 0; k < d.stack->level_count(); ++k) {
+        const Mesh& m = d.stack->level(k);
+        std::printf("  level %d: %zu vertices, %zu faces\n", k, m.vertex_count(), m.face_count());
+    }
+    const auto masked = std::count_if(d.mask.begin(), d.mask.end(), [](float m) { return m != 0.0f; });
+    std::printf("mask: %zu masked vertices\n", std::size_t(masked));
+    const std::size_t seams = d.uv ? d.uv->seams.size() : 0;
+    if (d.uv && d.uv->uv) {
+        std::printf("seams: %zu edges; UVs: %zu charts on %d tile(s)%s\n", seams, d.uv->uv->chart_count,
+                    d.uv->uv->tiles, d.uv->stale ? ", stale" : "");
+    } else {
+        std::printf("seams: %zu edges; UVs: none\n", seams);
+    }
+    std::size_t points = 0;
+    for (const auto& g : p.guides) points += g.size();
+    std::printf("guides: %zu strokes, %zu points\n", p.guides.size(), points);
+    if (p.cage) {
+        const RetopoStats rs = retopo_stats(p.cage->mesh);
+        std::printf("cage: %zu vertices, %zu quads, %zu other faces, %zu pending taps, mirror x %s\n", rs.vertices,
+                    rs.quads, rs.triangles + rs.ngons, p.cage->pen_positions.size(), p.cage->mirror_x ? "on" : "off");
+    } else {
+        std::printf("cage: none\n");
+    }
+    return 0;
+}
 
 int save(const Mesh& mesh, const std::string& path) {
     auto s = save_mesh(mesh, path);
@@ -253,9 +301,32 @@ bool parse_brush(std::istringstream& in, BrushSettings& b, std::string& error) {
 }
 
 int run_sculpt(const std::string& in_path, const std::string& script_path, const std::string& out_path) {
-    auto loaded = Document::load(in_path);
-    if (!loaded) return fail(loaded.error().message);
-    Document& doc = *loaded.value();
+    std::unique_ptr<Document> owned;
+    std::vector<std::vector<Vec3>> guides;
+    std::unique_ptr<RetopoMesh> retopo;
+    if (is_project_path(in_path)) {
+        auto project = load_project(in_path);
+        if (!project) return fail(project.error().message);
+        auto doc = Document::from_capture(project.value().document);
+        if (!doc) return fail(doc.error().message);
+        owned = std::move(doc).value();
+        guides = project.value().guides;
+        if (project.value().cage) retopo = std::make_unique<RetopoMesh>(owned->sculpt_reference(), *project.value().cage);
+    } else {
+        auto loaded = Document::load(in_path);
+        if (!loaded) return fail(loaded.error().message);
+        owned = std::move(loaded).value();
+    }
+    Document& doc = *owned;
+    auto save_session = [&](const std::string& path) {
+        std::optional<RetopoState> cage;
+        if (retopo) cage = retopo->state();
+        auto s = save_project({doc.capture(), guides, cage}, path);
+        if (!s) return fail(s.error().message);
+        std::printf("wrote %s (%d levels, %zu guides%s)\n", path.c_str(), doc.level_count(), guides.size(),
+                    retopo ? ", cage" : "");
+        return 0;
+    };
 
     std::ifstream script(script_path);
     if (!script) return fail("cannot open " + script_path);
@@ -267,8 +338,6 @@ int run_sculpt(const std::string& in_path, const std::string& script_path, const
     enum class Pending { Sculpt, Guide, Contour, Strip, LoopAround, Seam } pending = Pending::Sculpt;
     bool seam_erase = false;
     std::vector<Vec3> points;
-    std::vector<std::vector<Vec3>> guides;
-    std::unique_ptr<RetopoMesh> retopo;
     int contour_count = 0;
     Vec3 contour_view;
     float strip_width = 0;
@@ -515,6 +584,10 @@ int run_sculpt(const std::string& in_path, const std::string& script_path, const
             auto files = write_baked_asset(a, dir, name);
             if (!files) return fail(where() + files.error().message);
             for (const auto& f : files.value()) std::printf("wrote %s\n", f.c_str());
+        } else if (cmd == "save-project") {
+            std::string path;
+            if (!(in >> path)) return fail(where() + "expected 'save-project PATH'");
+            if (int rc = save_session(path)) return rc;
         } else if (cmd == "mask-clear") {
             doc.clear_mask();
         } else if (cmd == "mask-invert") {
@@ -525,6 +598,7 @@ int run_sculpt(const std::string& in_path, const std::string& script_path, const
     }
     doc.end_stroke();
     std::printf("replayed %d strokes\n", strokes);
+    if (is_project_path(out_path)) return save_session(out_path);
     return save(doc.mesh(), out_path);
 }
 
@@ -554,6 +628,7 @@ int main(int argc, char** argv) {
     if (cmd == "info" || cmd == "check") {
         bool json = flag(args, "--json");
         if (args.size() != 1) return usage();
+        if (cmd == "info" && is_project_path(args[0])) return project_info(args[0]);
         auto m = load(args[0]);
         if (!m) return fail(m.error().message);
         PrintReport r = check_printability(m.value());

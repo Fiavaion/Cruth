@@ -1,0 +1,4 @@
+# Deliberately empty: `cruth-cli sculpt session.cruth project_reload.stroke
+# resaved.cruth` loads a project and saves it again unchanged, which must
+# reproduce the file byte for byte.
+# SPDX-License-Identifier: MIT
