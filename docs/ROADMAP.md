@@ -37,7 +37,7 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 - [x] Finger sculpting: a finger on the model sculpts, a finger on the background still orbits; a mouse or trackpad sculpts the same way (I-01)
 - [x] "Draw with Finger" toggle in the Guides and Retopo panels
 - [x] Guide and cage overlays are occluded by the model, with a faint dashed pass for the hidden parts
-- [x] XCUITest smoke suite (26 tests) behind `./scripts/ipad.sh test`
+- [x] XCUITest smoke suite (29 tests) behind `./scripts/ipad.sh test`
 - [x] Autosave and restore of the current sculpt (L-04, partial): binary PLY of the current level in Application Support/Autosave, written off the main thread from a core snapshot (`cruth_document_snapshot`, `cruth_mesh_save`, `cruth_mesh_destroy` in `cruth.h`), debounced (3 s quiet, 60 s cap, 30 s minimum), saved inside a background task on background, atomic replace. Restored at launch with a message; a restore marker guards against crash loops and broken files are set aside, keeping the newest 3. "New Sculpt" is the reset command. Not kept: levels above and below the current one, undo history, mask, guides, retopo cage
 - [x] On-device diagnostics: os.Logger (subsystem `org.cruth.app`), a rolling 1 MB log file with absolute paths redacted, and "Share Diagnostics…" in the Cruth menu
 - [x] iPad shell is single-window (`UIApplicationSupportsMultipleScenes` false)
@@ -50,6 +50,7 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 - [x] UV packing: exact rotating-calipers chart boxes, MaxRects with 90° turns, tightest square tile, skyline packer above 500 charts per tile, texel padding reported in `UnwrapStats` (U-04)
 - [x] Retopology core: quad-pen taps chained into strips, slide loop, closed loop around a feature (`insert_loop_around`), insert loop in the C API, 32-step cage undo history, quad-pen rejection of folded, crossed and repeated quads (T-02, T-03)
 - [x] iPad Retopo tools: Quad Pen, Slide Loop, Insert Loop and Loop Around, finger-driven, with cage undo in Retopo mode (T-02, T-03)
+- [x] Retopology finishing tools, core to shell (T-03, T-05): Tweak drags a cage vertex over the sculpt as one undo step and welds it onto a vertex it is dropped on (a green ring shows the candidate; welds that would make the cage non-manifold, pinch or fold a face are refused and the vertex stays where it was dropped); Delete taps a face away with its orphaned vertices; Mirror X mirrors a one-sided cage across x = 0, welded on the centre line, for stats and Apply (the mirrored half draws fainter; faces across the line are counted, not copied); the overlay marks poles (pink rings) and non-quad faces (orange squares). CLI `tweak`, `delete-face` and `mirror`; finger UI tests for each
 - [x] Viewport display modes in a Display menu, in every mode and remembered between launches: Lit (the clay look), Flat (per-triangle normals from screen-space derivatives), X-Ray (fresnel-weighted, blended, no depth writes) and Normals (view-space normal as colour). A Wireframe overlay draws over any of them and shows polygon edges (quads after quad remesh, no fan diagonals) from `cruth_document_edge_count` / `cruth_document_copy_edges`, cached per topology revision; the surface takes a depth bias under it so the lines do not z-fight
 
 ### Measured (CPU reference, 4-core Linux VM, Release)
@@ -100,7 +101,7 @@ PRD target: 512³ in ≤ 1 s on M4 and ≤ 3 s on A14, through the Metal compute
 1. Hands-on iPad testing of the finger-driven tools (in progress: an iPad is connected).
 2. Seam painting in the shell (U-02); curvature and cavity bakes.
 3. Tangent-space multires detail and sparse on-disk levels, dyntopo (S-03), Metal compute paths for remesh and bake (K-03).
-4. Retopology leftovers: merge, symmetry, n-gon/pole warnings in the overlay (T-03, T-05), Pencil Pro barrel roll for loop count (I-02).
+4. Retopology leftovers: live symmetry while drawing (Mirror X mirrors the finished cage, not each stroke as it is drawn), Pencil Pro barrel roll for loop count (I-02).
 
 ## Phase 1: MVP (TestFlight)
 
