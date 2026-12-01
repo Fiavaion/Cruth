@@ -720,8 +720,12 @@ final class CruthUITests: XCTestCase {
         let level = app.staticTexts["levelLabel"]
         XCTAssertEqual(level.label, "L2/2")
         setFingerSculpting(true)
-        drag(from: CGVector(dx: 0.42, dy: 0.5), to: CGVector(dx: 0.58, dy: 0.5))
-        waitFor(undoButton, "isEnabled == true", timeout: 10, "the stroke at the top level did not sculpt")
+        // Three ridges, so the baked detail covers enough of the view to clear the bound below
+        // on every simulator size.
+        for dy in [0.42, 0.5, 0.58] {
+            drag(from: CGVector(dx: 0.42, dy: dy), to: CGVector(dx: 0.58, dy: dy))
+        }
+        waitFor(undoButton, "isEnabled == true", timeout: 10, "the strokes at the top level did not sculpt")
 
         selectMode("UV")
         waitFor(level, "label == 'L0/2'", timeout: 30, "UV mode did not show level 0")
