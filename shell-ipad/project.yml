@@ -58,6 +58,8 @@ targets:
           GCC_OPTIMIZATION_LEVEL: "2"
       base:
         PRODUCT_NAME: Cruth
+        # The icon is drawn by scripts/make-icon.swift.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         PRODUCT_BUNDLE_IDENTIFIER: $(CRUTH_BUNDLE_ID)
         TARGETED_DEVICE_FAMILY: "2"
         INFOPLIST_FILE: Cruth/Info.plist
