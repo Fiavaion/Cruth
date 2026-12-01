@@ -37,7 +37,7 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 - [x] Finger sculpting: a finger on the model sculpts, a finger on the background still orbits; a mouse or trackpad sculpts the same way (I-01)
 - [x] "Draw with Finger" toggle in the Guides and Retopo panels
 - [x] Guide and cage overlays are occluded by the model, with a faint dashed pass for the hidden parts
-- [x] XCUITest smoke suite (26 tests) behind `./scripts/ipad.sh test`
+- [x] XCUITest smoke suite (33 tests) behind `./scripts/ipad.sh test`
 - [x] Autosave and restore of the current sculpt (L-04, partial): binary PLY of the current level in Application Support/Autosave, written off the main thread from a core snapshot (`cruth_document_snapshot`, `cruth_mesh_save`, `cruth_mesh_destroy` in `cruth.h`), debounced (3 s quiet, 60 s cap, 30 s minimum), saved inside a background task on background, atomic replace. Restored at launch with a message; a restore marker guards against crash loops and broken files are set aside, keeping the newest 3. "New Sculpt" is the reset command. Not kept: levels above and below the current one, undo history, mask, guides, retopo cage
 - [x] On-device diagnostics: os.Logger (subsystem `org.cruth.app`), a rolling 1 MB log file with absolute paths redacted, and "Share Diagnostics…" in the Cruth menu
 - [x] iPad shell is single-window (`UIApplicationSupportsMultipleScenes` false)
@@ -51,6 +51,8 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 - [x] Retopology core: quad-pen taps chained into strips, slide loop, closed loop around a feature (`insert_loop_around`), insert loop in the C API, 32-step cage undo history, quad-pen rejection of folded, crossed and repeated quads (T-02, T-03)
 - [x] iPad Retopo tools: Quad Pen, Slide Loop, Insert Loop and Loop Around, finger-driven, with cage undo in Retopo mode (T-02, T-03)
 - [x] Viewport display modes in a Display menu, in every mode and remembered between launches: Lit (the clay look), Flat (per-triangle normals from screen-space derivatives), X-Ray (fresnel-weighted, blended, no depth writes) and Normals (view-space normal as colour). A Wireframe overlay draws over any of them and shows polygon edges (quads after quad remesh, no fan diagonals) from `cruth_document_edge_count` / `cruth_document_copy_edges`, cached per topology revision; the surface takes a depth bias under it so the lines do not z-fight
+- [x] Sculpt-side UX for hands-on testing and tutorial videos: New Sculpt offers Sphere or Cube (`make_dense_cube` / `cruth_document_create_cube`, 40 × 40 quads per side, keeps its box shape; `cruth-cli new cube --divisions N`); Symmetry & Falloff in the brush panel (Mirror Y and Z, radial 2–16 copies about X, Y or Z, five falloffs; remembered between launches); a View menu with Frame All, six presets (eased 0.3 s turn) and an Orthographic projection that keeps picking, strokes, the brush cursor and occluded overlays correct (pinch scales the view); Show Touches (circles under every touch, seen by a never-recognising gesture recognizer on the app window and drawn in a pass-through overlay window) and Hide Interface (with a corner button back) in the Cruth menu; Gestures & Tips and About Cruth sheets, the latter showing the bundled LICENSE, THIRD_PARTY_NOTICES.md and the third-party licence texts
+- [x] Fixed: a two-finger undo tap during finger drawing no longer adds a tiny guide or contour (a path dropped by a second finger is discarded), and a finger sculpt stroke waits for 10 pt of travel before touching the mesh, so the first finger of the tap leaves no dab. Quad-pen dots behind the model were already drawn hollow and dashed (d18b933)
 
 ### Measured (CPU reference, 4-core Linux VM, Release)
 
@@ -87,8 +89,6 @@ PRD target: 512³ in ≤ 1 s on M4 and ≤ 3 s on A14, through the Metal compute
 - UV packing is box-based, not polygon-aware: charts are packed by their rotated bounding boxes, so concave charts waste space (U-04).
 - VDM decode uses a unit TBN, while the normal map uses the exact MikkTSpace inverse.
 - The plain CLI `unwrap` output OBJ is still quads with no `vn`.
-- Quad-pen dots ignore occlusion.
-- A two-finger undo tap during finger drawing can add a tiny guide or contour first.
 - Autosave keeps the current level only, so a kill while you are working at a lower level loses the finer detail.
 - xcodebuild under Xcode 27.1 with iOS 26.5 simulators logs harmless `invalidDigitCount` and debugger version warnings.
 - Face rings on quad-remesh output are helical: a ring started anywhere tends to wind over the whole mesh, so Insert Loop on raw remesh output roughly triples the face count. Guide strokes align the field but do not close the loops around a feature; Loop Around now closes a loop by hand, but the remesher does not. The acceptance chain therefore uses a snapped relax for its hand-retopology step, and the PRD's "retopo the eye loops by hand" waits on loop-closing in the remesher, or on a bounded loop cut between poles (Loop Around covers the closed-loop case by hand).
