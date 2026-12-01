@@ -36,9 +36,13 @@ final class CruthUITests: XCTestCase {
     /// `autosaveDelay` sets the app's debug-only interval between edit-driven autosaves.
     private func launchApp(autosaveDelay: TimeInterval? = nil, restoreConfirmDelay: TimeInterval? = nil) {
         app = XCUIApplication()
-        // Pin the number format ("6,146"), the default (right-handed) layout and display.
+        // Pin the number format ("6,146"), the default (right-handed) layout, display,
+        // brush symmetry and falloff, and recording aids, so saved settings cannot leak in.
         app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-leftHanded", "NO",
                                 "-displayShading", "lit", "-displayWireframe", "NO",
+                                "-brushSymmetryX", "YES", "-brushSymmetryY", "NO", "-brushSymmetryZ", "NO",
+                                "-brushRadialCount", "1", "-brushRadialAxis", "1", "-brushFalloff", "smooth",
+                                "-showTouches", "NO", "-hideInterface", "NO",
                                 "-cruthAutosavePath", autosaveDirectory.path]
         if let autosaveDelay { app.launchArguments += ["-cruthAutosaveDelay", "\(autosaveDelay)"] }
         if let restoreConfirmDelay { app.launchArguments += ["-cruthRestoreConfirmDelay", "\(restoreConfirmDelay)"] }
@@ -279,6 +283,17 @@ final class CruthUITests: XCTestCase {
                       "two-finger tap placed a quad-pen corner: \(app.staticTexts["quadPenPending"].label)")
     }
 
+    func testTwoFingerTapInGuidesAddsNoGuide() {
+        setFingerSculpting(true)
+        selectMode("Guides")
+        let count = app.staticTexts["guideCount"]
+        XCTAssertTrue(count.waitForExistence(timeout: 10))
+        // Both fingers land on the model: an undo gesture, never a guide stroke.
+        viewport.twoFingerTap()
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(count.label, "0 strokes", "a two-finger tap added a guide")
+    }
+
     func testTwoFingerTapUndoesInInsertLoop() {
         let stats = openRetopo(tool: "strip")
         drag(from: CGVector(dx: 0.4, dy: 0.5), to: CGVector(dx: 0.6, dy: 0.5))
@@ -428,6 +443,102 @@ final class CruthUITests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: autosaveFile.path), "New Sculpt left the autosave behind")
     }
 
+    func testNewCubeSculptReplacesTheSphere() {
+        openNewSculpt(shape: "cube").buttons["newSculptConfirmButton"].firstMatch.tap()
+        // 40 x 40 quads per side: 6 * 40^2 + 2 vertices.
+        waitForVertexCount(9_602, timeout: 30)
+        XCTAssertEqual(triangleCount(), 19_200)
+        XCTAssertFalse(undoButton.isEnabled, "a new sculpt starts with no undo history")
+    }
+
+    // MARK: Brush settings
+
+    func testMirrorYStrokeSculptsTheOtherHalfAndUndoes() {
+        setFingerSculpting(true)
+        app.buttons["brushAdvancedButton"].tap()
+        setSwitch("symmetryYToggle", true)
+        // A stroke above the middle; with Mirror Y its twin lands below the middle.
+        let lowerHalf = CGRect(x: 0.42, y: 0.54, width: 0.16, height: 0.14)
+        let before = viewportPixels(lowerHalf)
+        drag(from: CGVector(dx: 0.42, dy: 0.4), to: CGVector(dx: 0.58, dy: 0.4))
+        waitFor(undoButton, "isEnabled == true", timeout: 10, "the stroke did not record an undo step")
+        XCTAssertEqual(vertexCount(), initialVertices, "a sculpt stroke must not change topology")
+        XCTAssertGreaterThan(waitForViewportChange(from: before, threshold: 0.003, region: lowerHalf), 0.003,
+                             "Mirror Y left the lower half unchanged")
+
+        undoButton.tap()
+        waitFor(undoButton, "isEnabled == false", timeout: 10, "undo did not return to the initial state")
+        XCTAssertLessThan(waitForViewportMatch(before, region: lowerHalf), 0.002, "undo did not remove the mirrored dab")
+    }
+
+    // MARK: View
+
+    func testOrthographicViewPresetsAndStroke() {
+        // The wireframe makes turns visible: the lit sphere looks the same from every side.
+        setWireframe(true)
+        let perspective = viewportPixels()
+        selectViewMenuItem("projection.orthographic")
+        XCTAssertGreaterThan(waitForViewportChange(from: perspective, threshold: 0.0025), 0.0025,
+                             "Orthographic looks like Perspective")
+        let framed = viewportPixels()
+        selectViewMenuItem("view.top")
+        XCTAssertGreaterThan(waitForViewportChange(from: framed, threshold: 0.0025), 0.0025, "Top did not turn the view")
+        selectViewMenuItem("view.frameAll")
+        XCTAssertLessThan(waitForViewportMatch(framed), 0.002, "Frame All did not return to the framed view")
+
+        // Orthographic rays still find the surface under the finger.
+        setFingerSculpting(true)
+        drag(from: CGVector(dx: 0.42, dy: 0.5), to: CGVector(dx: 0.58, dy: 0.5))
+        waitFor(undoButton, "isEnabled == true", timeout: 10, "a finger stroke in Orthographic did not sculpt")
+    }
+
+    // MARK: Recording aids
+
+    func testHideInterfaceKeepsAWayBack() {
+        setFingerSculpting(true)
+        let modePicker = app.segmentedControls["modePicker"]
+        setMenuToggle(menu: "cruthMenu", "hideInterfaceToggle", true)
+        waitFor(modePicker, "exists == false", timeout: 5, "Hide Interface left the mode picker on screen")
+        let back = app.buttons["showInterfaceButton"]
+        XCTAssertTrue(back.waitForExistence(timeout: 5), "no way back from Hide Interface")
+
+        // Sculpting keeps working while the interface is hidden.
+        drag(from: CGVector(dx: 0.42, dy: 0.5), to: CGVector(dx: 0.58, dy: 0.5))
+        back.tap()
+        XCTAssertTrue(modePicker.waitForExistence(timeout: 5), "Show Interface did not bring the mode picker back")
+        XCTAssertFalse(back.exists)
+        waitFor(undoButton, "isEnabled == true", timeout: 10, "a stroke with the interface hidden did not sculpt")
+    }
+
+    func testShowTouchesLeavesStrokesWorking() {
+        setMenuToggle(menu: "cruthMenu", "showTouchesToggle", true)
+        setFingerSculpting(true)
+        drag(from: CGVector(dx: 0.42, dy: 0.5), to: CGVector(dx: 0.58, dy: 0.5))
+        waitFor(undoButton, "isEnabled == true", timeout: 10, "a finger stroke with Show Touches on did not sculpt")
+        undoButton.tap()
+        waitFor(undoButton, "isEnabled == false", timeout: 10, "a toolbar tap with Show Touches on did not undo")
+    }
+
+    // MARK: Help
+
+    func testGesturesAndAboutSheetsOpenAndClose() {
+        openCruthMenuItem("gesturesButton")
+        let gesturesDone = app.buttons["gesturesDone"]
+        XCTAssertTrue(gesturesDone.waitForExistence(timeout: 10), "Gestures & Tips did not open")
+        XCTAssertTrue(app.staticTexts["Two-finger tap"].exists, "Gestures & Tips lists no two-finger tap")
+        gesturesDone.tap()
+        waitFor(gesturesDone, "exists == false", timeout: 10, "Done did not close Gestures & Tips")
+
+        openCruthMenuItem("aboutButton")
+        let aboutDone = app.buttons["aboutDone"]
+        XCTAssertTrue(aboutDone.waitForExistence(timeout: 10), "About Cruth did not open")
+        XCTAssertTrue(app.staticTexts["aboutVersion"].label.hasPrefix("Version "))
+        let licence = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'MIT License'")).firstMatch
+        XCTAssertTrue(licence.waitForExistence(timeout: 5), "the bundled LICENSE is not shown")
+        aboutDone.tap()
+        waitFor(aboutDone, "exists == false", timeout: 10, "Done did not close About Cruth")
+    }
+
     // MARK: Display
 
     func testDisplayModesAndWireframeChangeTheViewport() {
@@ -531,14 +642,17 @@ final class CruthUITests: XCTestCase {
         waitFor(toggle, "exists == false", timeout: 5, "the Display menu did not close", file: file, line: line)
     }
 
-    /// The centre of the viewport (on the model, clear of the panels) as a
-    /// small RGBA thumbnail, so screenshots can be compared cheaply.
-    private func viewportPixels() -> [UInt8] {
+    /// The centre of the viewport (on the model, clear of the panels).
+    private static let viewportCentre = CGRect(x: 0.35, y: 0.3, width: 0.3, height: 0.4)
+
+    /// A region of the viewport (normalised, the centre by default) as a small
+    /// RGBA thumbnail, so screenshots can be compared cheaply.
+    private func viewportPixels(_ region: CGRect = CruthUITests.viewportCentre) -> [UInt8] {
         let side = 128
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         guard let image = viewport.screenshot().image.cgImage else { return pixels }
-        let crop = CGRect(x: CGFloat(image.width) * 0.35, y: CGFloat(image.height) * 0.3,
-                          width: CGFloat(image.width) * 0.3, height: CGFloat(image.height) * 0.4)
+        let crop = CGRect(x: CGFloat(image.width) * region.minX, y: CGFloat(image.height) * region.minY,
+                          width: CGFloat(image.width) * region.width, height: CGFloat(image.height) * region.height)
         guard let centre = image.cropping(to: crop.integral) else { return pixels }
         pixels.withUnsafeMutableBytes { buffer in
             let context = CGContext(data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8,
@@ -561,20 +675,22 @@ final class CruthUITests: XCTestCase {
     /// bound the caller asserts, so an in-between frame doesn't end the wait early); returns the
     /// last difference seen.
     private func waitForViewportChange(from reference: [UInt8], threshold: Double = 0.002,
-                                       timeout: TimeInterval = 3) -> Double {
-        waitForViewport(reference, timeout: timeout) { $0 > threshold }
+                                       region: CGRect = CruthUITests.viewportCentre, timeout: TimeInterval = 3) -> Double {
+        waitForViewport(reference, region: region, timeout: timeout) { $0 > threshold }
     }
 
     /// Waits for a frame that matches `reference`; returns the last difference seen.
-    private func waitForViewportMatch(_ reference: [UInt8], timeout: TimeInterval = 3) -> Double {
-        waitForViewport(reference, timeout: timeout) { $0 <= 0.002 }
+    private func waitForViewportMatch(_ reference: [UInt8], region: CGRect = CruthUITests.viewportCentre,
+                                      timeout: TimeInterval = 3) -> Double {
+        waitForViewport(reference, region: region, timeout: timeout) { $0 <= 0.002 }
     }
 
-    private func waitForViewport(_ reference: [UInt8], timeout: TimeInterval, until done: (Double) -> Bool) -> Double {
+    private func waitForViewport(_ reference: [UInt8], region: CGRect, timeout: TimeInterval,
+                                 until done: (Double) -> Bool) -> Double {
         let deadline = Date().addingTimeInterval(timeout)
         var last = 0.0
         repeat {
-            last = difference(reference, viewportPixels())
+            last = difference(reference, viewportPixels(region))
             if done(last) { return last }
             Thread.sleep(forTimeInterval: 0.1)
         } while Date() < deadline
@@ -588,14 +704,50 @@ final class CruthUITests: XCTestCase {
     }
 
     private func setFingerSculpting(_ on: Bool, file: StaticString = #filePath, line: UInt = #line) {
-        let toggle = app.switches["fingerSculptingToggle"]
-        XCTAssertTrue(toggle.waitForExistence(timeout: 10), file: file, line: line)
+        setSwitch("fingerSculptingToggle", on, file: file, line: line)
+    }
+
+    /// Sets a switch in a panel by its identifier.
+    private func setSwitch(_ identifier: String, _ on: Bool, file: StaticString = #filePath, line: UInt = #line) {
+        let toggle = app.switches[identifier]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "switch '\(identifier)' not found", file: file, line: line)
         let want = on ? "1" : "0"
         if toggle.value as? String != want {
             // Tap the switch itself (trailing edge); the label half does not toggle.
             toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         }
-        waitFor(toggle, "value == %@", want, timeout: 5, "Finger Sculpting toggle did not switch", file: file, line: line)
+        waitFor(toggle, "value == %@", want, timeout: 5, "switch '\(identifier)' did not switch", file: file, line: line)
+    }
+
+    /// Sets a toggle inside a top-bar menu; the menu closes either way.
+    private func setMenuToggle(menu: String, _ identifier: String, _ on: Bool,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        app.buttons[menu].firstMatch.tap()
+        let toggle = app.descendants(matching: .any)[identifier].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "'\(identifier)' not in the menu", file: file, line: line)
+        let isOn = (toggle.value as? String) == "1" || toggle.isSelected
+        if isOn != on {
+            toggle.tap()
+        } else {
+            app.buttons[menu].firstMatch.tap()  // close the menu unchanged
+        }
+        waitFor(toggle, "exists == false", timeout: 5, "the menu did not close", file: file, line: line)
+    }
+
+    private func openCruthMenuItem(_ identifier: String, file: StaticString = #filePath, line: UInt = #line) {
+        app.buttons["cruthMenu"].firstMatch.tap()
+        let item = app.buttons[identifier].firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 10), "'\(identifier)' not in the Cruth menu", file: file, line: line)
+        item.tap()
+    }
+
+    /// View menu > an item by identifier ("view.top", "projection.orthographic", ...).
+    private func selectViewMenuItem(_ identifier: String, file: StaticString = #filePath, line: UInt = #line) {
+        app.buttons["viewMenu"].firstMatch.tap()
+        let item = app.buttons[identifier].firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 10), "'\(identifier)' not in the View menu", file: file, line: line)
+        item.tap()
+        waitFor(item, "exists == false", timeout: 5, "the View menu did not close", file: file, line: line)
     }
 
     private func selectMode(_ title: String, file: StaticString = #filePath, line: UInt = #line) {
@@ -688,11 +840,14 @@ final class CruthUITests: XCTestCase {
         return label
     }
 
-    /// Cruth menu > New Sculpt; returns the confirmation alert.
-    private func openNewSculpt(file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+    /// Cruth menu > New Sculpt > a shape ("sphere", "cube"); returns the confirmation alert.
+    private func openNewSculpt(shape: String = "sphere", file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
         app.buttons["cruthMenu"].firstMatch.tap()
-        let item = app.buttons["newSculptButton"].firstMatch
-        XCTAssertTrue(item.waitForExistence(timeout: 10), "New Sculpt not in the Cruth menu", file: file, line: line)
+        let submenu = app.buttons["newSculptButton"].firstMatch
+        XCTAssertTrue(submenu.waitForExistence(timeout: 10), "New Sculpt not in the Cruth menu", file: file, line: line)
+        submenu.tap()
+        let item = app.buttons["newSculpt.\(shape)"].firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 10), "\(shape) not in New Sculpt", file: file, line: line)
         item.tap()
         let alert = app.alerts.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 10), "New Sculpt did not ask first", file: file, line: line)
