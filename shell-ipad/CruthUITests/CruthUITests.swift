@@ -751,6 +751,34 @@ final class CruthUITests: XCTestCase {
         XCTAssertEqual(vertexCount(), initialVertices, "seam edits must not touch the mesh")
     }
 
+    func testSeamsAndUnwrapSurviveARelaunch() {
+        app.terminate()
+        launchApp(autosaveDelay: 3600)  // only leaving the foreground saves
+        waitForVertexCount(initialVertices, timeout: 30)
+        setFingerSculpting(true)
+        selectMode("UV")
+        let seams = app.staticTexts["seamCount"]
+        XCTAssertTrue(seams.waitForExistence(timeout: 10), "the UV panel did not open")
+        drag(from: CGVector(dx: 0.4, dy: 0.5), to: CGVector(dx: 0.6, dy: 0.5))
+        waitFor(seams, "label != '0 seams'", timeout: 10, "a finger stroke over the model added no seams")
+        let painted = seams.label
+        let charts = unwrapInUV()
+        XCTAssertGreaterThan(charts, 0)
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(waitForFile(autosaveFile, timeout: 20), "backgrounding did not write the project autosave")
+        app.terminate()
+
+        launchApp()
+        waitForVertexCount(initialVertices, timeout: 60)
+        selectMode("UV")
+        XCTAssertTrue(seams.waitForExistence(timeout: 10), "the UV panel did not open after the relaunch")
+        XCTAssertEqual(seams.label, painted, "the painted seams were not restored")
+        let stats = app.staticTexts["unwrapStats"]
+        XCTAssertTrue(stats.waitForExistence(timeout: 10), "the unwrap was not restored")
+        XCTAssertEqual(leadingNumber(stats), charts, "the restored unwrap has a different chart count")
+    }
+
     func testUVEraseRemovesPaintedSeamsAndUndoBringsThemBack() {
         let seams = openUV()
         drag(from: CGVector(dx: 0.4, dy: 0.5), to: CGVector(dx: 0.6, dy: 0.5))

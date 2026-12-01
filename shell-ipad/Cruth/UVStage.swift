@@ -91,7 +91,6 @@ extension SculptSession {
             flash(refusal)
             return
         }
-        let geometry = cruth_document_geometry_revision(document)
         guard redo ? cruth_redo(document) : cruth_undo(document) else { return }
         if cruth_document_level(document) != 0 {
             _ = redo ? cruth_undo(document) : cruth_redo(document)
@@ -102,7 +101,7 @@ extension SculptSession {
         uvStepsSinceEntry += redo ? 1 : -1
         Log.input.info(redo ? "Redo" : "Undo")
         refresh()
-        if cruth_document_geometry_revision(document) != geometry { markDirty() }
+        markDirty()  // projects keep seams and UVs, which this step changed
     }
 
     // MARK: Seams
@@ -125,7 +124,10 @@ extension SculptSession {
             report(status, isTap ? "Seam tap" : "Seam stroke")
             return
         }
-        if edit.edges_changed > 0 { uvStepsSinceEntry += 1 }
+        if edit.edges_changed > 0 {
+            uvStepsSinceEntry += 1
+            markDirty()  // projects keep seams
+        }
         Log.input.info("Seam \(isTap ? "tap" : "stroke") \(seamErase ? "erased" : "added") \(edit.edges_changed) edges, " +
                        "\(edit.segments_skipped) gaps")
         refresh()
@@ -142,6 +144,7 @@ extension SculptSession {
         let status = cruth_seam_clear(document)
         guard status == CRUTH_OK else { return report(status, "Clear seams") }
         uvStepsSinceEntry += 1
+        markDirty()
         Log.input.info("Clear seams")
         refresh()
     }
@@ -151,7 +154,7 @@ extension SculptSession {
     /// Unwraps level 0 into one tile, along the painted seams.
     func unwrap() {
         guard document != nil, !isBusy else { return }
-        runInBackground("Unwrapping…", command: "Unwrap, \(seamCount) seams", dirties: false) { doc in
+        runInBackground("Unwrapping…", command: "Unwrap, \(seamCount) seams") { doc in
             var options = cruth_unwrap_options_default()
             options.tiles = 1
             return cruth_document_unwrap(doc, &options, nil)
