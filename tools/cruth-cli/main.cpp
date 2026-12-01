@@ -35,7 +35,9 @@ int usage() {
         "usage: cruth-cli <command> [options]\n"
         "\n"
         "commands:\n"
-        "  new <sphere|cube|plane> <out> [--levels N] [--size S]  create a base mesh\n"
+        "  new <sphere|cube|plane> <out> [--levels N] [--size S] [--divisions N]\n"
+        "                                                        create a base mesh; a cube with --divisions\n"
+        "                                                        has N x N quads per side\n"
         "  info <in>                                             counts and bounds\n"
         "  check <in> [--json]                                   3D-print check (exit 2 if not printable)\n"
         "  repair <in> <out>                                     weld, fix winding, fill holes\n"
@@ -403,10 +405,11 @@ int main(int argc, char** argv) {
     if (cmd == "new") {
         int levels = std::atoi(option(args, "--levels", "5").c_str());
         float size = std::strtof(option(args, "--size", "1").c_str(), nullptr);
+        int divisions = std::atoi(option(args, "--divisions", "0").c_str());
         if (args.size() != 2 || size <= 0) return usage();
         Mesh m;
         if (args[0] == "sphere") m = make_quad_sphere(levels, size);
-        else if (args[0] == "cube") m = make_cube(size);
+        else if (args[0] == "cube") m = divisions > 0 ? make_dense_cube(divisions, size) : make_cube(size);
         else if (args[0] == "plane") m = make_plane(levels > 0 ? 1 << std::min(levels, 10) : 1, size);
         else return usage();
         return save(m, args[1]);
