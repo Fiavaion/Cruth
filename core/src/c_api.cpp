@@ -2,6 +2,7 @@
 #include "cruth/cruth.h"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <new>
 #include <string>
@@ -671,5 +672,279 @@ bool cruth_undo(CruthDocument* doc) { return doc && guarded_value(false, [&] { r
 bool cruth_redo(CruthDocument* doc) { return doc && guarded_value(false, [&] { return doc->doc.redo(); }); }
 bool cruth_can_undo(const CruthDocument* doc) { return doc && doc->doc.can_undo(); }
 bool cruth_can_redo(const CruthDocument* doc) { return doc && doc->doc.can_redo(); }
+
+}  // extern "C"
+
+// UV and bake stage -----------------------------------------------------------
+
+struct CruthBake {
+    cruth::BakedAsset asset;
+    std::size_t charts = 0;
+};
+
+namespace {
+
+constexpr uint32_t kBakeMapBits[] = {CRUTH_BAKE_MAP_NORMAL, CRUTH_BAKE_MAP_HEIGHT, CRUTH_BAKE_MAP_AO, CRUTH_BAKE_MAP_VDM};
+constexpr uint32_t kAllBakeMaps = CRUTH_BAKE_MAP_NORMAL | CRUTH_BAKE_MAP_HEIGHT | CRUTH_BAKE_MAP_AO | CRUTH_BAKE_MAP_VDM;
+
+cruth::BakeMap bake_map_of(uint32_t bit) {
+    switch (bit) {
+        case CRUTH_BAKE_MAP_HEIGHT: return cruth::BakeMap::Height;
+        case CRUTH_BAKE_MAP_AO: return cruth::BakeMap::AmbientOcclusion;
+        case CRUTH_BAKE_MAP_VDM: return cruth::BakeMap::VectorDisplacement;
+        default: return cruth::BakeMap::TangentNormal;
+    }
+}
+
+CruthUnwrapStats to_c(const cruth::UnwrapStats& s, int tiles) {
+    CruthUnwrapStats out{};
+    out.charts = s.charts;
+    out.tiles = tiles;
+    out.texels_per_unit = s.texels_per_unit;
+    out.utilisation = s.utilisation;
+    out.max_stretch = s.max_stretch;
+    out.padding_texels = s.padding_texels;
+    out.padding_met = s.padding_met;
+    return out;
+}
+
+CruthStatus seam_result(const cruth::Result<cruth::SeamEdit>& r, CruthSeamEdit* result) {
+    if (!r) return from_error(r.error());
+    if (result) {
+        result->edges_changed = r.value().edges_changed;
+        result->segments_skipped = r.value().segments_skipped;
+    }
+    return CRUTH_OK;
+}
+
+}  // namespace
+
+extern "C" {
+
+CruthStatus cruth_seam_paint(CruthDocument* doc, const CruthVec3* points, uint32_t count, bool erase,
+                             CruthSeamEdit* result) {
+    if (result) *result = {};
+    if (!doc || !points || count == 0) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "seam stroke needs a document and points");
+    return guarded([&] { return seam_result(doc->doc.paint_seam(to_points(points, count), erase), result); });
+}
+
+CruthStatus cruth_seam_tap(CruthDocument* doc, CruthVec3 point, bool erase, CruthSeamEdit* result) {
+    if (result) *result = {};
+    if (!doc) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] { return seam_result(doc->doc.tap_seam(to_core(point), erase), result); });
+}
+
+CruthStatus cruth_seam_clear(CruthDocument* doc) {
+    if (!doc) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] {
+        doc->doc.clear_seams();
+        return CRUTH_OK;
+    });
+}
+
+size_t cruth_seam_count(const CruthDocument* doc) { return doc ? doc->doc.seams().size() : 0; }
+
+size_t cruth_seam_copy_segments(const CruthDocument* doc, float* out, size_t float_capacity) {
+    if (!doc) return 0;
+    return guarded_value<size_t>(0, [&] {
+        const cruth::Mesh& base = doc->doc.base_view();
+        const auto& seams = doc->doc.seams();
+        const std::size_t room = out ? float_capacity / 6 : 0;
+        for (std::size_t e = 0; e < seams.size() && e < room; ++e) {
+            const cruth::Vec3 a = base.positions[seams[e].first], b = base.positions[seams[e].second];
+            float* o = out + e * 6;
+            o[0] = a.x; o[1] = a.y; o[2] = a.z;
+            o[3] = b.x; o[4] = b.y; o[5] = b.z;
+        }
+        return seams.size();
+    });
+}
+
+CruthStatus cruth_seam_copy_indices(const CruthDocument* doc, uint32_t* out, size_t index_capacity) {
+    if (!doc || !out) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    const auto& seams = doc->doc.seams();
+    if (index_capacity < seams.size() * 2) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "buffer too small");
+    for (std::size_t e = 0; e < seams.size(); ++e) {
+        out[2 * e] = seams[e].first;
+        out[2 * e + 1] = seams[e].second;
+    }
+    return CRUTH_OK;
+}
+
+CruthUnwrapOptions cruth_unwrap_options_default(void) {
+    CruthUnwrapOptions o{};
+    o.resolution = 2048;
+    o.padding_texels = 4;
+    o.tiles = 1;
+    o.max_chart_angle_degrees = 60.0f;
+    return o;
+}
+
+CruthStatus cruth_document_unwrap(CruthDocument* doc, const CruthUnwrapOptions* options, CruthUnwrapStats* stats) {
+    if (stats) *stats = {};
+    if (!doc) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    const CruthUnwrapOptions o = options ? *options : cruth_unwrap_options_default();
+    if (o.resolution < 64 || o.resolution > 8192 || o.padding_texels < 0 || o.padding_texels > 64 || o.tiles < 1 ||
+        o.tiles > 4 || !(o.max_chart_angle_degrees >= 1.0f && o.max_chart_angle_degrees <= 180.0f)) {
+        return fail(CRUTH_ERROR_INVALID_ARGUMENT,
+                    "unwrap: resolution 64..8192, padding 0..64, tiles 1..4, chart angle 1..180 degrees");
+    }
+    return guarded([&] {
+        cruth::UnwrapOptions u;
+        u.resolution = o.resolution;
+        u.padding_texels = o.padding_texels;
+        u.tiles = o.tiles;
+        u.max_chart_angle_degrees = o.max_chart_angle_degrees;
+        auto r = doc->doc.unwrap(u);
+        if (!r) return from_error(r.error());
+        if (stats) *stats = to_c(r.value(), o.tiles);
+        return CRUTH_OK;
+    });
+}
+
+bool cruth_document_has_uv(const CruthDocument* doc) { return doc && doc->doc.base_uv(); }
+bool cruth_document_uv_stale(const CruthDocument* doc) { return doc && doc->doc.uv_stale(); }
+
+CruthUnwrapStats cruth_document_unwrap_stats(const CruthDocument* doc) {
+    if (!doc || !doc->doc.base_uv()) return CruthUnwrapStats{};
+    return to_c(doc->doc.unwrap_stats(), doc->doc.base_uv()->tiles);
+}
+
+uint64_t cruth_document_uv_revision(const CruthDocument* doc) { return doc ? doc->doc.uv_revision() : 0; }
+
+size_t cruth_uv_corner_count(const CruthDocument* doc) {
+    const cruth::UVSet* uv = doc ? doc->doc.base_uv() : nullptr;
+    if (!uv) return 0;
+    // Fan triangulation: a polygon of n corners gives n - 2 triangles.
+    return (uv->corner_uv.size() - 2 * uv->face_chart.size()) * 3;
+}
+
+CruthStatus cruth_uv_copy_corners(const CruthDocument* doc, float* out, size_t float_capacity) {
+    if (!doc || !out) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] {
+        const cruth::UVSet* uv = doc->doc.base_uv();
+        if (!uv) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "the base level has no UVs yet; unwrap first");
+        const cruth::Mesh& base = doc->doc.base_view();
+        if (float_capacity < base.triangle_count() * 3 * CRUTH_UV_CORNER_FLOATS) {
+            return fail(CRUTH_ERROR_INVALID_ARGUMENT, "buffer too small");
+        }
+        auto corners = cruth::uv_corner_buffer(base, *uv);
+        if (!corners) return from_error(corners.error());
+        std::copy(corners.value().begin(), corners.value().end(), out);
+        return CRUTH_OK;
+    });
+}
+
+size_t cruth_uv_edge_count(const CruthDocument* doc) {
+    if (!doc) return 0;
+    return guarded_value<size_t>(0, [&] { return doc->doc.uv_layout().size() / CRUTH_UV_EDGE_FLOATS; });
+}
+
+CruthStatus cruth_uv_copy_edges(const CruthDocument* doc, float* out, size_t float_capacity) {
+    if (!doc || !out) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] {
+        const auto& layout = doc->doc.uv_layout();
+        if (float_capacity < layout.size()) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "buffer too small");
+        std::copy(layout.begin(), layout.end(), out);
+        return CRUTH_OK;
+    });
+}
+
+CruthBakeOptions cruth_bake_options_default(void) {
+    CruthBakeOptions o{};
+    o.texture_size = 2048;
+    o.maps = CRUTH_BAKE_MAP_NORMAL | CRUTH_BAKE_MAP_HEIGHT | CRUTH_BAKE_MAP_AO;
+    o.ao_samples = 32;
+    o.max_distance = 0;
+    return o;
+}
+
+CruthStatus cruth_document_bake(CruthDocument* doc, const CruthBakeOptions* options, CruthBake** out) {
+    if (out) *out = nullptr;
+    if (!doc || !out) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    const CruthBakeOptions o = options ? *options : cruth_bake_options_default();
+    if (o.texture_size < 64 || o.texture_size > 8192 || (o.maps & kAllBakeMaps) == 0 || (o.maps & ~kAllBakeMaps) != 0 ||
+        o.ao_samples < 1 || o.ao_samples > 256 || !(o.max_distance >= 0) || !std::isfinite(o.max_distance)) {
+        return fail(CRUTH_ERROR_INVALID_ARGUMENT,
+                    "bake: texture size 64..8192, known maps (at least one), AO samples 1..256, distance >= 0");
+    }
+    return guarded([&] {
+        cruth::DocumentBakeOptions b;
+        b.resolution = o.texture_size;
+        b.ao_samples = o.ao_samples;
+        b.max_distance = o.max_distance;
+        b.maps.clear();
+        for (uint32_t bit : kBakeMapBits) {
+            if (o.maps & bit) b.maps.push_back(bake_map_of(bit));
+        }
+        auto r = doc->doc.bake(b);
+        if (!r) return from_error(r.error());
+        *out = new CruthBake{std::move(r).value(), doc->doc.unwrap_stats().charts};
+        return CRUTH_OK;
+    });
+}
+
+CruthBakeReport cruth_bake_report(const CruthBake* bake) {
+    CruthBakeReport r{};
+    if (!bake) return r;
+    const cruth::BakedAsset& a = bake->asset;
+    r.triangles = a.low.triangle_count();
+    r.charts = bake->charts;
+    r.texels = a.stats.texels;
+    r.misses = a.stats.misses;
+    r.tiles = std::max(1, a.uv.tiles);
+    r.texture_size = a.resolution;
+    r.max_distance = a.stats.max_distance;
+    r.self_bake = a.self_bake;
+    r.uv_stale = a.uv_stale;
+    bool first = true;
+    for (const auto& m : a.maps) {
+        for (uint32_t bit : kBakeMapBits) {
+            if (bake_map_of(bit) == m.map) r.maps |= bit;
+        }
+        if (m.map != cruth::BakeMap::Height) continue;
+        for (float v : m.image.pixels) {
+            r.height_min = first ? v : std::min(r.height_min, v);
+            r.height_max = first ? v : std::max(r.height_max, v);
+            first = false;
+        }
+    }
+    return r;
+}
+
+CruthStatus cruth_bake_copy_rgba8(const CruthBake* bake, uint32_t map, int32_t tile, uint8_t* out,
+                                  size_t byte_capacity) {
+    if (!bake || !out) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    if ((map & kAllBakeMaps) == 0 || (map & ~kAllBakeMaps) != 0 || (map & (map - 1)) != 0) {
+        return fail(CRUTH_ERROR_INVALID_ARGUMENT, "map must be one CRUTH_BAKE_MAP_* bit");
+    }
+    return guarded([&] {
+        const cruth::BakeMap want = bake_map_of(map);
+        for (const auto& m : bake->asset.maps) {
+            if (m.map != want || m.tile != tile) continue;
+            const std::size_t bytes = std::size_t(m.image.width) * std::size_t(m.image.height) * 4;
+            if (byte_capacity < bytes) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "buffer too small");
+            const auto rgba = cruth::bake_preview_rgba8(m);
+            std::copy(rgba.begin(), rgba.end(), out);
+            return CRUTH_OK;
+        }
+        return fail(CRUTH_ERROR_INVALID_ARGUMENT, "that map and tile were not baked");
+    });
+}
+
+CruthStatus cruth_bake_export(const CruthBake* bake, const char* directory, const char* name, uint64_t* file_count) {
+    if (file_count) *file_count = 0;
+    if (!bake || !directory || !name || !*name) {
+        return fail(CRUTH_ERROR_INVALID_ARGUMENT, "bake, directory and name are required");
+    }
+    return guarded([&] {
+        auto files = cruth::write_baked_asset(bake->asset, directory, name);
+        if (!files) return from_error(files.error());
+        if (file_count) *file_count = files.value().size();
+        return CRUTH_OK;
+    });
+}
+
+void cruth_bake_destroy(CruthBake* bake) { delete bake; }
 
 }  // extern "C"

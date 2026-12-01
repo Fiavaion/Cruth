@@ -9,10 +9,12 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
 
+#include "cruth/bake.hpp"
 #include "cruth/bvh.hpp"
 #include "cruth/decimate.hpp"
 #include "cruth/mesh.hpp"
@@ -22,6 +24,8 @@
 #include "cruth/raycast.hpp"
 #include "cruth/result.hpp"
 #include "cruth/sculpt.hpp"
+#include "cruth/uv.hpp"
+#include "cruth/uv_stage.hpp"
 #include "cruth/voxel_remesh.hpp"
 
 namespace cruth {
@@ -43,6 +47,38 @@ struct GameAssetReport {
     std::size_t texels = 0;
     std::size_t misses = 0;
     std::vector<std::string> files;
+};
+
+// A bake of the finest level onto the base level (PRD K-01, K-02): the low
+// mesh, its UVs and the maps, independent of the document once made.
+struct BakedAsset {
+    Mesh low;
+    UVSet uv;
+    std::vector<BakedMap> maps;
+    BakeStats stats;
+    int resolution = 0;     // texels per tile side
+    bool self_bake = false;  // the document had one level, so the base was baked onto itself
+    bool uv_stale = false;   // seams changed after the unwrap the bake used
+};
+
+// Writes <name>.obj (fan-triangulated, with vt and vn, as baked) and one file
+// per map: <name>_<map>.png (normal 16-bit, AO 8-bit) or .exr (height and VDM,
+// 32-bit float). With more than one UDIM tile, map files are
+// <name>_<map>.<1001 + tile>.<ext>. Returns the paths written.
+Result<std::vector<std::string>> write_baked_asset(const BakedAsset& asset, const std::string& directory,
+                                                   const std::string& name);
+
+// Options for Document::bake; the cage distance follows BakeOptions (0 = auto).
+struct DocumentBakeOptions {
+    int resolution = 2048;
+    std::vector<BakeMap> maps{BakeMap::TangentNormal, BakeMap::Height, BakeMap::AmbientOcclusion};
+    int ao_samples = 32;
+    float max_distance = 0;
+};
+
+struct SeamEdit {
+    std::size_t edges_changed = 0;     // seam edges added (or removed when erasing)
+    std::size_t segments_skipped = 0;  // stroke steps with no edge path within the search bound
 };
 
 class Document {
@@ -96,6 +132,41 @@ public:
     // <name>_height.exr into `directory`. Does not change the document.
     Result<GameAssetReport> export_game_asset(const std::string& directory, const GameAssetOptions& options);
 
+    // UV and bake stage (PRD U-01..U-04, K-01, K-02). Seams and UVs belong to
+    // the base level (level 0): the low-poly game mesh. Both are part of the
+    // undo history; topology commands (remeshes, decimate, retopology,
+    // set_mesh, repair) clear them and their undo restores them; subdivide and
+    // level changes keep them. Editing seams keeps existing UVs but marks them
+    // stale until the next unwrap.
+    // Level 0 with pending strokes folded in (ends a stroke in progress).
+    const Mesh& base_mesh();
+    // Level 0 for display, without folding anything in: live while sculpting
+    // at level 0; while at a higher level, strokes there reach it on the next command.
+    const Mesh& base_view() const { return level_ == 0 ? mesh_ : multires_.level(0); }
+    const std::vector<MeshEdge>& seams() const;  // sorted, a < b, base vertex ids
+    const UVSet* base_uv() const;               // nullptr before the first unwrap
+    bool uv_stale() const;
+    const UnwrapStats& unwrap_stats() const;    // of the stored UVs
+    // Bumps whenever seams, UVs or the stale flag change (including by undo
+    // and topology commands). Positions can change without it: watch
+    // geometry_revision too for buffers that carry positions.
+    std::uint64_t uv_revision() const { return uv_revision_; }
+
+    // Paints (or erases) seam edges along a polyline of points on the base
+    // mesh. One undo step when anything changed.
+    Result<SeamEdit> paint_seam(std::span<const Vec3> points, bool erase);
+    // Adds (or erases) the base edge nearest to point. One undo step when it changed.
+    Result<SeamEdit> tap_seam(Vec3 point, bool erase);
+    void clear_seams();
+    // Unwraps level 0 with the painted seams (options.seams and face_groups
+    // are ignored) and stores the UVs as one undo step.
+    Result<UnwrapStats> unwrap(UnwrapOptions options);
+    // UV-space polygon edges of the stored UVs (uv_layout_segments), cached per uv_revision.
+    const std::vector<float>& uv_layout() const;
+    // Bakes the finest level onto level 0 with the stored UVs. Does not change
+    // the document. Fails when there are no UVs yet.
+    Result<BakedAsset> bake(const DocumentBakeOptions& options);
+
     void clear_mask();
     void invert_mask();
 
@@ -124,9 +195,20 @@ public:
     const BvhUpdates& bvh_updates() const { return bvh_updates_; }
 
 private:
+    struct UvState {
+        std::vector<MeshEdge> seams;
+        std::optional<UVSet> uv;
+        UnwrapStats stats;
+        bool stale = false;
+    };
+    using UvSnapshot = std::shared_ptr<const UvState>;  // nullptr: no seams, no UVs
+    struct UvSwap {
+        UvSnapshot before, after;
+    };
     struct State {
         MultiresStack stack;
         int level = 0;
+        UvSnapshot uv;
     };
     using Snapshot = std::shared_ptr<const State>;
     struct StateSwap {
@@ -134,7 +216,7 @@ private:
     };
     struct Entry {
         std::string label;
-        std::variant<SculptDelta, StateSwap> change;
+        std::variant<SculptDelta, StateSwap, UvSwap> change;
     };
 
     void push(Entry entry);
@@ -144,6 +226,10 @@ private:
     void apply_state(State state, std::string label);
     Status replace_keeping_detail(Mesh low, int detail_levels, std::string label);
     const TriangleBVH& bvh() const;
+    void set_uv_state(UvSnapshot uv);
+    void apply_uv_state(UvState next, std::string label);
+    Result<SeamEdit> edit_seams(std::span<const MeshEdge> edges, bool erase, std::string label);
+    const TriangleBVH& base_bvh();
 
     MultiresStack multires_;
     int level_ = 0;
@@ -163,6 +249,14 @@ private:
 
     mutable std::vector<Index> edges_;
     mutable std::uint64_t edges_topology_ = ~std::uint64_t(0);
+
+    UvSnapshot uv_;
+    std::uint64_t uv_revision_ = 0;
+    TriangleBVH base_bvh_;
+    VertexAdjacency base_adjacency_;
+    std::uint64_t base_bvh_key_ = ~std::uint64_t(0), base_bvh_geometry_ = ~std::uint64_t(0);
+    mutable std::vector<float> uv_layout_;
+    mutable std::uint64_t uv_layout_revision_ = ~std::uint64_t(0);
 };
 
 const char* brush_name(BrushType type);
