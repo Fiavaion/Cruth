@@ -3,6 +3,8 @@
 // Exercises the same Document commands the iPad shell uses, so every feature
 // can be scripted, tested in CI and profiled without an iPad attached.
 // SPDX-License-Identifier: MIT
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -80,6 +82,12 @@ int usage() {
         "  slide-loop X Y Z T  slide the edge loop through the edge nearest X Y Z by T in (-1, 1)\n"
         "  retopo-undo | retopo-redo   step through the retopology's own history\n"
         "  retopo-relax N | retopo-apply L   relax, or replace the sculpt keeping L levels\n"
+        "  seam | seam-erase stroke (p lines, then end) -> paint or erase base-level seam edges\n"
+        "  seam-tap X Y Z [erase]  add (or erase) the base edge nearest X Y Z\n"
+        "  seams-clear\n"
+        "  unwrap [R] [tiles T] [angle A] [padding P]  UVs for level 0 with the painted seams\n"
+        "  bake DIR NAME [size N] [maps LIST] [ao-samples N]  bake the finest level onto level 0\n"
+        "                    and write DIR/NAME.obj + maps (default size 1024, maps normal,height,ao)\n"
         "brush types: standard clay inflate smooth flatten pinch crease grab mask\n",
         stderr);
     return 64;
@@ -88,6 +96,33 @@ int usage() {
 int fail(const std::string& message) {
     std::fprintf(stderr, "cruth-cli: %s\n", message.c_str());
     return 1;
+}
+
+double seconds_since(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+// Comma-separated bake map names (bake_map_name) into maps.
+bool parse_maps(const std::string& list, std::vector<BakeMap>& maps, std::string& error) {
+    maps.clear();
+    for (std::size_t start = 0; start <= list.size();) {
+        const std::size_t comma = std::min(list.find(',', start), list.size());
+        const std::string name = list.substr(start, comma - start);
+        bool found = false;
+        for (BakeMap m : {BakeMap::TangentNormal, BakeMap::ObjectNormal, BakeMap::Height, BakeMap::VectorDisplacement,
+                          BakeMap::AmbientOcclusion}) {
+            if (name == bake_map_name(m)) {
+                maps.push_back(m);
+                found = true;
+            }
+        }
+        if (!found) {
+            error = "unknown map '" + name + "'";
+            return false;
+        }
+        start = comma + 1;
+    }
+    return true;
 }
 
 std::string option(std::vector<std::string>& args, const std::string& name, const std::string& fallback) {
@@ -223,7 +258,8 @@ int run_sculpt(const std::string& in_path, const std::string& script_path, const
     std::string raw;
     int line_no = 0, strokes = 0;
     // A stroke's samples feed sculpting, a guide or a retopology tool.
-    enum class Pending { Sculpt, Guide, Contour, Strip, LoopAround } pending = Pending::Sculpt;
+    enum class Pending { Sculpt, Guide, Contour, Strip, LoopAround, Seam } pending = Pending::Sculpt;
+    bool seam_erase = false;
     std::vector<Vec3> points;
     std::vector<std::vector<Vec3>> guides;
     std::unique_ptr<RetopoMesh> retopo;
@@ -333,6 +369,11 @@ int run_sculpt(const std::string& in_path, const std::string& script_path, const
                 auto r = retopo->insert_loop_around(points);
                 if (!r) return fail(where() + r.error().message);
                 std::printf("loop around: %zu vertices\n", r.value().size());
+            } else if (pending == Pending::Seam) {
+                auto r = doc.paint_seam(points, seam_erase);
+                if (!r) return fail(where() + r.error().message);
+                std::printf("seam: %zu edges %s, %zu steps skipped, %zu seam edges\n", r.value().edges_changed,
+                            seam_erase ? "erased" : "added", r.value().segments_skipped, doc.seams().size());
             } else if (pending == Pending::Strip) {
                 auto r = retopo->add_strip(points, strip_width, strip_segments);
                 if (!r) return fail(where() + r.error().message);
@@ -376,6 +417,66 @@ int run_sculpt(const std::string& in_path, const std::string& script_path, const
             std::size_t target = 0;
             if (!(in >> target) || target < 4) return fail(where() + "expected 'decimate N' with N >= 4");
             doc.decimate(target);
+        } else if (cmd == "seam" || cmd == "seam-erase") {
+            pending = Pending::Seam;
+            seam_erase = cmd == "seam-erase";
+            points.clear();
+        } else if (cmd == "seam-tap") {
+            Vec3 p;
+            if (!(in >> p.x >> p.y >> p.z)) return fail(where() + "expected 'seam-tap X Y Z [erase]'");
+            std::string mode;
+            in >> mode;
+            auto r = doc.tap_seam(p, mode == "erase");
+            if (!r) return fail(where() + r.error().message);
+        } else if (cmd == "seams-clear") {
+            doc.clear_seams();
+        } else if (cmd == "unwrap") {
+            UnwrapOptions o;
+            o.resolution = 1024;
+            if (int r = 0; in >> r) o.resolution = r;
+            in.clear();
+            std::string k;
+            while (in >> k) {
+                if (k == "tiles") in >> o.tiles;
+                else if (k == "angle") in >> o.max_chart_angle_degrees;
+                else if (k == "padding") in >> o.padding_texels;
+                else return fail(where() + "unknown unwrap option '" + k + "'");
+                if (in.fail()) return fail(where() + "bad value for '" + k + "'");
+            }
+            const auto start = std::chrono::steady_clock::now();
+            auto r = doc.unwrap(o);
+            if (!r) return fail(where() + r.error().message);
+            std::printf("unwrap: %zu base faces, %zu seam edges -> %zu charts on %d tile(s), %.0f%% used, %.1f ms\n",
+                        doc.base_mesh().face_count(), doc.seams().size(), r.value().charts, o.tiles,
+                        double(r.value().utilisation) * 100.0, seconds_since(start) * 1000.0);
+        } else if (cmd == "bake") {
+            std::string dir, name;
+            if (!(in >> dir >> name)) return fail(where() + "expected 'bake DIR NAME [size N] [maps LIST] [ao-samples N]'");
+            DocumentBakeOptions o;
+            o.resolution = 1024;
+            std::string k;
+            while (in >> k) {
+                if (k == "size") in >> o.resolution;
+                else if (k == "ao-samples") in >> o.ao_samples;
+                else if (k == "maps") {
+                    std::string list;
+                    in >> list;
+                    if (!parse_maps(list, o.maps, error)) return fail(where() + error);
+                } else return fail(where() + "unknown bake option '" + k + "'");
+                if (in.fail()) return fail(where() + "bad value for '" + k + "'");
+            }
+            const auto start = std::chrono::steady_clock::now();
+            auto r = doc.bake(o);
+            if (!r) return fail(where() + r.error().message);
+            const double bake_s = seconds_since(start);
+            const BakedAsset& a = r.value();
+            std::printf("bake: %zu low triangles, %zu high faces, %d px x %d tile(s): %zu texels, %zu missed, %.2f s%s%s\n",
+                        a.low.triangle_count(), doc.sculpt_reference().face_count(), a.resolution, std::max(1, a.uv.tiles),
+                        a.stats.texels, a.stats.misses, bake_s,
+                        a.self_bake ? " (single level: baked onto itself)" : "", a.uv_stale ? " (UVs stale)" : "");
+            auto files = write_baked_asset(a, dir, name);
+            if (!files) return fail(where() + files.error().message);
+            for (const auto& f : files.value()) std::printf("wrote %s\n", f.c_str());
         } else if (cmd == "mask-clear") {
             doc.clear_mask();
         } else if (cmd == "mask-invert") {
@@ -519,20 +620,8 @@ int main(int argc, char** argv) {
         const std::string list = option(args, "--maps", "normal,height");
         if (args.size() != 3) return usage();
         std::vector<BakeMap> maps;
-        for (std::size_t start = 0; start <= list.size();) {
-            const std::size_t comma = std::min(list.find(',', start), list.size());
-            const std::string name = list.substr(start, comma - start);
-            bool found = false;
-            for (BakeMap m : {BakeMap::TangentNormal, BakeMap::ObjectNormal, BakeMap::Height,
-                              BakeMap::VectorDisplacement, BakeMap::AmbientOcclusion}) {
-                if (name == bake_map_name(m)) {
-                    maps.push_back(m);
-                    found = true;
-                }
-            }
-            if (!found) return fail("unknown map '" + name + "'");
-            start = comma + 1;
-        }
+        std::string error;
+        if (!parse_maps(list, maps, error)) return fail(error);
         UVSet uv;
         auto low = load_mesh(args[0], &uv);
         if (!low) return fail(low.error().message);
