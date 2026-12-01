@@ -65,4 +65,4 @@ Phase 0 (headless core) has met its exit gate locally. See ROADMAP for measureme
 - GCC 16 (Homebrew) has been run on this Mac: clean, 3/3 ctest. GitHub Actions CI is not running at the moment (account billing problem), so local GCC, ASan and licence-guard runs stand in.
 - To change project settings, edit `shell-ipad/project.yml` (then `./scripts/ipad.sh generate`), never the generated project.
 
-Next work, in order: hands-on iPad testing of the finger-driven tools, tangent-space multires, Metal compute paths, then phase 1 (TestFlight MVP). Hands-on iPad testing is in progress (an iPad is connected).
+Next work, in order: a second hands-on test run (the first, of the finger-driven sculpt, guide and retopo tools, passed on the iPad; the sculpt extras, retopo finishing tools, UV and bake stage and project files have only been run in the simulator), tangent-space multires, Metal compute paths, then phase 1 (TestFlight MVP).
