@@ -12,8 +12,8 @@ import UIKit
 /// - Pencil double-tap toggles invert; Pencil Pro squeeze toggles Smooth.
 /// - Hover (M2+ iPads, or a pointer) shows the brush footprint before contact.
 ///
-/// In Retopo mode, Quad Pen and Insert Loop take taps, Slide Loop takes a drag
-/// and the other tools take strokes.
+/// In Retopo mode, Quad Pen, Insert Loop and Delete take taps, Slide Loop and
+/// Tweak take a drag, and the other tools take strokes.
 ///
 /// With "finger sculpting" on, a single finger or a pointer click that lands on
 /// the model sculpts; one that lands on the background still orbits. Pointer
@@ -42,6 +42,11 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
     private let pathLayer = CAShapeLayer()
     private let penLayer = CAShapeLayer()  // pending quad-pen taps
     private let hiddenPenLayer = CAShapeLayer()  // ones behind the model: hollow, faint, dashed
+    private let mirrorRetopoLayer = CAShapeLayer()  // the Mirror X half, fainter than the cage
+    private let poleLayer = CAShapeLayer()          // PRD T-05: poles as rings
+    private let nonQuadLayer = CAShapeLayer()       // and non-quad faces as squares
+    private let hiddenMarkerLayer = CAShapeLayer()  // either kind behind the model
+    private let mergeLayer = CAShapeLayer()         // the vertex a tweak would weld onto
     private var pathPoints: [SIMD3<Float>] = []
     private var drawnOverlay: OverlayKey?
 
@@ -52,6 +57,14 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
     private var touchOrigin: (location: CGPoint, hit: SIMD3<Float>?)?
     private var touchTravelled = false
     private var slide: (axis: SIMD3<Float>, plane: (point: SIMD3<Float>, normal: SIMD3<Float>))?
+    /// A Tweak drag: the screen offset from the finger to the vertex, kept as it
+    /// moves, and where the vertex is now.
+    private var tweak: (offset: CGPoint, point: SIMD3<Float>)?
+    /// Screen distances, in points: from the touch to the vertex Tweak picks, from
+    /// a dragged vertex to the one it welds onto, and from a tap to the face Delete removes.
+    private static let vertexPickRadius: CGFloat = 30
+    private static let mergeRadius: CGFloat = 16
+    private static let facePickRadius: CGFloat = 20
     /// Screen distance, in points, a touch may move and still count as a tap.
     private static let tapSlop: CGFloat = 10
     /// Screen distance, in points, from the touch to the edge Insert Loop or
@@ -99,6 +112,25 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         penLayer.strokeColor = UIColor.black.withAlphaComponent(0.6).cgColor
         penLayer.lineWidth = 1
         layer.addSublayer(penLayer)
+
+        mirrorRetopoLayer.fillColor = UIColor.clear.cgColor
+        mirrorRetopoLayer.strokeColor = UIColor.systemTeal.withAlphaComponent(0.45).cgColor
+        mirrorRetopoLayer.lineWidth = 1
+        layer.insertSublayer(mirrorRetopoLayer, below: retopoLayer)
+        hiddenMarkerLayer.fillColor = UIColor.clear.cgColor
+        hiddenMarkerLayer.strokeColor = UIColor.systemPink.withAlphaComponent(0.45).cgColor
+        hiddenMarkerLayer.lineWidth = 1
+        hiddenMarkerLayer.lineDashPattern = [2, 2]
+        poleLayer.fillColor = UIColor.clear.cgColor
+        poleLayer.strokeColor = UIColor.systemPink.cgColor
+        poleLayer.lineWidth = 2
+        nonQuadLayer.fillColor = UIColor.systemOrange.cgColor
+        nonQuadLayer.strokeColor = UIColor.black.withAlphaComponent(0.6).cgColor
+        nonQuadLayer.lineWidth = 1
+        mergeLayer.fillColor = UIColor.systemGreen.withAlphaComponent(0.25).cgColor
+        mergeLayer.strokeColor = UIColor.systemGreen.cgColor
+        mergeLayer.lineWidth = 2
+        for marker in [hiddenMarkerLayer, poleLayer, nonQuadLayer, mergeLayer] { layer.addSublayer(marker) }
 
         cursor.fillColor = UIColor.clear.cgColor
         cursor.strokeColor = UIColor.white.withAlphaComponent(0.8).cgColor
@@ -203,8 +235,28 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
             (isVisible(p) ? pen : hiddenPen).append(UIBezierPath(ovalIn: CGRect(x: q.x - 5, y: q.y - 5,
                                                                                 width: 10, height: 10)))
         }
+        // Mirror X: the mirrored half, fainter; its hidden parts join the cage's.
+        let mirrorCage = UIBezierPath()
+        let mirrorEdges = session.retopoMirrorEdges
+        for i in stride(from: 0, to: mirrorEdges.count - 1, by: 2) {
+            polyline([mirrorEdges[i], mirrorEdges[i + 1]], shown: mirrorCage, hidden: hiddenCage)
+        }
+        // Problem markers (PRD T-05): rings on poles, squares on non-quad faces.
+        let poles = UIBezierPath(), nonQuads = UIBezierPath(), hiddenMarkers = UIBezierPath()
+        for (points, ring) in [(session.retopoPoles, true), (session.retopoNonQuads, false)] {
+            for p in points {
+                guard let q = camera.project(p, viewSize: size) else { continue }
+                let box = CGRect(x: q.x - 4, y: q.y - 4, width: 8, height: 8)
+                let marker = ring ? UIBezierPath(ovalIn: box) : UIBezierPath(rect: box)
+                (isVisible(p) ? (ring ? poles : nonQuads) : hiddenMarkers).append(marker)
+            }
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        mirrorRetopoLayer.path = mirrorCage.cgPath
+        poleLayer.path = poles.cgPath
+        nonQuadLayer.path = nonQuads.cgPath
+        hiddenMarkerLayer.path = hiddenMarkers.cgPath
         penLayer.path = pen.cgPath
         hiddenPenLayer.path = hiddenPen.cgPath
         guideLayer.path = guides.cgPath
@@ -226,6 +278,9 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         var guides: [[SIMD3<Float>]]
         var cage: [SIMD3<Float>]
         var pen: [SIMD3<Float>]
+        var mirror: [SIMD3<Float>]
+        var poles: [SIMD3<Float>]
+        var nonQuads: [SIMD3<Float>]
     }
 
     private func overlayKey(camera: OrbitCamera) -> OverlayKey {
@@ -233,7 +288,9 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         return OverlayKey(camera: camera, size: bounds.size, generation: session.documentGeneration,
                           geometry: document.map { cruth_document_geometry_revision($0) } ?? 0,
                           topology: document.map { cruth_document_topology_revision($0) } ?? 0,
-                          guides: session.guideStrokes, cage: session.retopoEdges, pen: session.quadPenPending)
+                          guides: session.guideStrokes, cage: session.retopoEdges, pen: session.quadPenPending,
+                          mirror: session.retopoMirrorEdges, poles: session.retopoPoles,
+                          nonQuads: session.retopoNonQuads)
     }
 
     /// Fraction of a point's depth by which the model may lie in front of it
@@ -406,6 +463,7 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         touchTool = session.mode == .retopo && session.retopoTool.input != .stroke ? session.retopoTool : nil
         touchTravelled = false
         slide = nil
+        tweak = nil
         sculptTouch = session.mode == .sculpt
         if sculptTouch { session.beginStroke() }
         if touchTool != nil {
@@ -443,6 +501,12 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         } else if let tool = touchTool {
             if slide != nil {
                 session.endSlideLoop()
+            } else if let tweak {
+                if commit {
+                    session.endTweak(mergeRadius: worldRadius(Self.mergeRadius, at: tweak.point))
+                } else {
+                    session.cancelTweak()
+                }
             } else if commit, !touchTravelled, let hit = touchOrigin?.hit {
                 switch tool {
                 case .quadPen: session.quadPenTap(at: hit)
@@ -452,12 +516,15 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
                     } else {
                         session.flash("Tap closer to an edge")
                     }
+                case .delete: session.deleteFace(near: hit, within: worldRadius(Self.facePickRadius, at: hit))
                 default: break
                 }
             }
             touchTool = nil
             touchOrigin = nil
             slide = nil
+            tweak = nil
+            mergeLayer.path = nil
         } else {
             // Guide or retopology stroke: hand the surface path to the session.
             let points = pathPoints
@@ -495,6 +562,11 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
                     slide = (axis, (hit, -renderer.camera.forward))
                 }
             }
+            if touchTool == .tweak, let hit = origin.hit { beginTweak(near: hit, on: origin.location) }
+        }
+        if tweak != nil {
+            trackTweak(to: location)
+            return
         }
         guard let slide else { return }
         let ray = renderer.camera.ray(through: location, viewSize: bounds.size)
@@ -504,6 +576,51 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         let drag = ray.origin + ray.direction * (simd_dot(slide.plane.point - ray.origin, slide.plane.normal) / denom)
             - slide.plane.point
         session.updateSlideLoop(simd_dot(drag, slide.axis) / axisSquared)
+    }
+
+    /// Tweak: picks the cage vertex nearest to where the touch landed, if it is
+    /// within vertexPickRadius on screen, and starts dragging it.
+    private func beginTweak(near hit: SIMD3<Float>, on location: CGPoint) {
+        guard let renderer else { return }
+        // Generous in 3D (the vertex may sit off the surface point under the
+        // finger), then exact on screen.
+        guard let vertex = session.nearestCageVertex(to: hit, within: 2 * worldRadius(Self.vertexPickRadius, at: hit)),
+              let screen = renderer.camera.project(vertex.position, viewSize: bounds.size),
+              hypot(screen.x - location.x, screen.y - location.y) <= Self.vertexPickRadius else {
+            session.flash(session.retopoEdges.isEmpty ? "Draw some of the cage first." : "Start the drag on a cage vertex")
+            return
+        }
+        guard session.beginTweak(vertex: vertex.index) else { return }
+        tweak = (CGPoint(x: screen.x - location.x, y: screen.y - location.y), vertex.position)
+    }
+
+    /// Moves the tweaked vertex to the surface under the finger (plus the offset
+    /// it started with) and rings the vertex a drop there would weld onto.
+    private func trackTweak(to location: CGPoint) {
+        guard let renderer, let current = tweak else { return }
+        let target = CGPoint(x: location.x + current.offset.x, y: location.y + current.offset.y)
+        if let point = surfacePoint(at: target) {
+            session.updateTweak(point)
+            tweak?.point = point
+        }
+        let candidate = session.tweakCandidate(within: worldRadius(Self.mergeRadius, at: tweak?.point ?? current.point))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let candidate, let q = renderer.camera.project(candidate, viewSize: bounds.size) {
+            mergeLayer.path = UIBezierPath(ovalIn: CGRect(x: q.x - 9, y: q.y - 9, width: 18, height: 18)).cgPath
+        } else {
+            mergeLayer.path = nil
+        }
+        CATransaction.commit()
+    }
+
+    /// Object-space length that spans `points` on screen at p.
+    private func worldRadius(_ points: CGFloat, at p: SIMD3<Float>) -> Float {
+        guard let renderer,
+              let a = renderer.camera.project(p, viewSize: bounds.size),
+              let b = renderer.camera.project(p + renderer.camera.right, viewSize: bounds.size) else { return 0 }
+        let perUnit = hypot(b.x - a.x, b.y - a.y)
+        return perUnit > 0 ? Float(points / perUnit) : 0
     }
 
     /// Whether the cage edge the core picks for hit (the nearest in 3D, as in
