@@ -147,6 +147,12 @@ CruthStatus cruth_document_create_sphere(int32_t levels, float radius, CruthDocu
     return guarded([&] { return make_document(cruth::make_quad_sphere(levels, radius), out); });
 }
 
+CruthStatus cruth_document_create_cube(int32_t divisions, float size, CruthDocument** out) {
+    if (!out || size <= 0) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "out must be non-null and size > 0");
+    *out = nullptr;
+    return guarded([&] { return make_document(cruth::make_dense_cube(divisions, size), out); });
+}
+
 CruthStatus cruth_document_create_plane(int32_t divisions, float size, CruthDocument** out) {
     if (!out || size <= 0) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "out must be non-null and size > 0");
     *out = nullptr;

@@ -2,6 +2,8 @@
 #include "cruth/primitives.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <unordered_map>
 
 #include "cruth/subdivide.hpp"
 
@@ -21,6 +23,42 @@ Mesh make_cube(float size) {
     m.add_face({2, 6, 7, 3});  // +Y
     m.add_face({0, 4, 6, 2});  // -X
     m.add_face({1, 3, 7, 5});  // +X
+    return m;
+}
+
+Mesh make_dense_cube(int divisions, float size) {
+    const int n = std::clamp(divisions, 1, 512);
+    const float step = size / float(n), h = size * 0.5f;
+    Mesh m;
+    m.reserve(6 * std::size_t(n) * n + 2, 6 * std::size_t(n) * n, 24 * std::size_t(n) * n);
+    // Vertices are keyed by their lattice point, so the sides share their edges and corners.
+    std::unordered_map<std::uint32_t, Index> lattice;
+    lattice.reserve(6 * std::size_t(n) * n + 2);
+    auto vertex = [&](int x, int y, int z) {
+        const auto key = std::uint32_t((x * (n + 1) + y) * (n + 1) + z);
+        auto [it, added] = lattice.try_emplace(key, Index(m.vertex_count()));
+        if (added) m.add_vertex({float(x) * step - h, float(y) * step - h, float(z) * step - h});
+        return it->second;
+    };
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int side = 0; side < 2; ++side) {
+            // u × v points out of the side, so (u, v) quads wind counter-clockwise seen from outside.
+            const int u = side ? (axis + 1) % 3 : (axis + 2) % 3;
+            const int v = side ? (axis + 2) % 3 : (axis + 1) % 3;
+            auto corner = [&](int i, int j) {
+                int c[3];
+                c[axis] = side ? n : 0;
+                c[u] = i;
+                c[v] = j;
+                return vertex(c[0], c[1], c[2]);
+            };
+            for (int j = 0; j < n; ++j) {
+                for (int i = 0; i < n; ++i) {
+                    m.add_face({corner(i, j), corner(i + 1, j), corner(i + 1, j + 1), corner(i, j + 1)});
+                }
+            }
+        }
+    }
     return m;
 }
 

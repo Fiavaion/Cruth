@@ -8,7 +8,9 @@ import UIKit
 /// - Apple Pencil: raw coalesced touches with pressure become stroke samples.
 /// - One finger orbits, two fingers pan and pinch-zoom.
 /// - Mouse or trackpad: click-drag orbits, two-finger scroll pans, pinch zooms.
-/// - Two-finger tap undoes, three-finger tap redoes.
+/// - Two-finger tap undoes, three-finger tap redoes. A finger sculpt stroke
+///   touches the mesh only once the finger has moved past the tap slop (or
+///   lifted), so the first finger of a two-finger tap never leaves a dab.
 /// - Pencil double-tap toggles invert; Pencil Pro squeeze toggles Smooth.
 /// - Hover (M2+ iPads, or a pointer) shows the brush footprint before contact.
 ///
@@ -32,6 +34,15 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
     /// The touch began in Sculpt mode, so it stays a sculpt stroke even if the mode changes under it.
     private var sculptTouch = false
     private var grabPlane: (point: SIMD3<Float>, normal: SIMD3<Float>)?
+    /// A finger sculpt stroke's samples (view points and pressure) held back until
+    /// the finger moves past the tap slop; nil once the stroke has begun.
+    private var heldSamples: [(point: CGPoint, pressure: Float)]?
+
+    /// The View menu request last applied, and the transition it started.
+    private var appliedViewSerial = 0
+    private var transition: (from: OrbitCamera, to: OrbitCamera, start: CFTimeInterval)?
+    private var transitionLink: CADisplayLink?
+    private static let transitionDuration: CFTimeInterval = 0.3
 
     // Guides and retopology draw as overlays, re-projected when the camera moves.
     // Parts hidden behind the model go to a faint dashed twin layer.
@@ -114,8 +125,58 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
 
     /// Called by SwiftUI when the session publishes a change.
     func sessionDidChange() {
+        if let renderer, renderer.camera.orthographic != session.orthographic {
+            stopTransition()
+            renderer.camera.setOrthographic(session.orthographic)
+        }
+        if session.viewRequest.serial != appliedViewSerial {
+            appliedViewSerial = session.viewRequest.serial
+            applyView(session.viewRequest.preset)
+        }
         setNeedsLayout()
         setNeedsDisplay()
+    }
+
+    // MARK: View menu
+
+    /// Turns to a preset direction about the current target, or with nil frames
+    /// the model as at launch, in a short eased transition.
+    private func applyView(_ preset: ViewPreset?) {
+        guard let renderer, !session.isBusy else { return }
+        let from = renderer.camera
+        var to = from
+        if let preset {
+            to.yaw = preset.yaw
+            to.pitch = preset.pitch
+        } else {
+            let framed = OrbitCamera()
+            to.yaw = framed.yaw
+            to.pitch = framed.pitch
+            let b = session.bounds()
+            to.frame(center: b.center, radius: b.radius)
+        }
+        stopTransition()
+        transition = (from, to, CACurrentMediaTime())
+        let link = CADisplayLink(target: self, selector: #selector(stepTransition))
+        link.add(to: .main, forMode: .common)
+        transitionLink = link
+    }
+
+    @objc private func stepTransition() {
+        guard let renderer, let transition else { return stopTransition() }
+        let t = Float(min((CACurrentMediaTime() - transition.start) / Self.transitionDuration, 1))
+        let eased = t * t * (3 - 2 * t)
+        renderer.camera = t < 1 ? transition.from.interpolated(to: transition.to, t: eased) : transition.to
+        if t >= 1 { stopTransition() }
+        setNeedsLayout()
+        setNeedsDisplay()
+    }
+
+    /// Any touch or gesture takes the camera over from a running transition.
+    private func stopTransition() {
+        transitionLink?.invalidate()
+        transitionLink = nil
+        transition = nil
     }
 
     /// The overlay refreshes here, so the gesture callbacks and session changes
@@ -144,17 +205,18 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         let size = bounds.size
         var tested: [SIMD3<Float>: Bool] = [:]  // cage edges share endpoints
 
-        // A point is hidden when a ray from the eye meets the model clearly before
+        // A point is hidden when its line of sight meets the model clearly before
         // reaching it. Overlay points are snapped to the surface, so they hit
-        // themselves; the tolerance scales with depth to absorb float error and
-        // small drift after sculpting, without flicker.
+        // themselves; the tolerance scales with viewing distance to absorb float
+        // error and small drift after sculpting, without flicker. Orthographic
+        // sight lines start far back, so they scale with the equivalent distance.
         func isVisible(_ p: SIMD3<Float>) -> Bool {
             if let known = tested[p] { return known }
-            let offset = p - camera.eye
-            let depth = simd_length(offset)
+            let sight = camera.sightLine(to: p)
+            let slack = (camera.orthographic ? camera.equivalentDistance : sight.length) * Self.occlusionTolerance
             var visible = true
-            if depth > 0, let hit = session.raycast(origin: camera.eye, direction: offset / depth) {
-                visible = simd_distance(hit.position, camera.eye) >= depth * (1 - Self.occlusionTolerance)
+            if sight.length > 0, let hit = session.raycast(origin: sight.origin, direction: sight.direction) {
+                visible = simd_distance(hit.position, sight.origin) >= sight.length - slack
             }
             tested[p] = visible
             return visible
@@ -313,6 +375,7 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
     }
 
     @objc private func handleOrbit(_ g: UIPanGestureRecognizer) {
+        stopTransition()
         let t = g.translation(in: self)
         g.setTranslation(.zero, in: self)
         renderer?.camera.orbit(dx: Float(t.x), dy: Float(t.y))
@@ -321,6 +384,7 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
     }
 
     @objc private func handlePan(_ g: UIPanGestureRecognizer) {
+        stopTransition()
         let t = g.translation(in: self)
         g.setTranslation(.zero, in: self)
         renderer?.camera.pan(dx: Float(t.x), dy: Float(t.y), viewHeight: Float(bounds.height))
@@ -329,6 +393,7 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
     }
 
     @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
+        stopTransition()
         renderer?.camera.zoom(by: Float(g.scale))
         g.scale = 1
         setNeedsLayout()
@@ -400,14 +465,17 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         guard strokeTouch == nil, (event?.buttonMask ?? []).subtracting(.primary).isEmpty,
               let touch = touches.first(where: { sculpts(with: $0) && !($0.type == .direct && fingersDown > 1) })
         else { return }
+        stopTransition()
         strokeTouch = touch
         grabPlane = nil
+        heldSamples = nil
         pathPoints.removeAll()
         touchTool = session.mode == .retopo && session.retopoTool.input != .stroke ? session.retopoTool : nil
         touchTravelled = false
         slide = nil
         sculptTouch = session.mode == .sculpt
-        if sculptTouch { session.beginStroke() }
+        // A finger may turn out to be half of a two-finger tap: hold its samples back.
+        if sculptTouch { if touch.type == .direct { heldSamples = [] } else { session.beginStroke() } }
         if touchTool != nil {
             let location = touch.location(in: self)
             touchOrigin = (location, surfacePoint(at: location))
@@ -436,9 +504,12 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
     }
 
     /// commit is false when the touch turned into navigation or was cancelled:
-    /// a pending tap is then dropped rather than placed.
+    /// a pending tap, a held finger stroke or a guide or retopology path is then
+    /// dropped rather than placed.
     private func finishStroke(commit: Bool) {
         if sculptTouch {
+            if heldSamples != nil, commit { beginHeldStroke() }
+            heldSamples = nil
             session.endStroke()
         } else if let tool = touchTool {
             if slide != nil {
@@ -462,7 +533,7 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
             // Guide or retopology stroke: hand the surface path to the session.
             let points = pathPoints
             pathPoints.removeAll()
-            session.completePath(points, viewDirection: renderer?.camera.forward ?? SIMD3(0, 0, -1))
+            if commit { session.completePath(points, viewDirection: renderer?.camera.forward ?? SIMD3(0, 0, -1)) }
         }
         strokeTouch = nil
         sculptTouch = false
@@ -546,27 +617,46 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         }
         for sample in samples {
             let point = sample.preciseLocation(in: self)
-            let ray = renderer.camera.ray(through: point, viewSize: bounds.size)
             let pressure = Self.pressure(of: sample)
-
-            if session.brush == .grab {
-                // Grab drags along a plane facing the camera through the first hit,
-                // because the surface under the pencil moves with the stroke.
-                if let plane = grabPlane {
-                    let denom = simd_dot(ray.direction, plane.normal)
-                    guard abs(denom) > 1e-6 else { continue }
-                    let t = simd_dot(plane.point - ray.origin, plane.normal) / denom
-                    session.addSample(ray.origin + ray.direction * t, pressure: pressure)
-                } else if let hit = session.raycast(origin: ray.origin, direction: ray.direction) {
-                    grabPlane = (hit.position, -renderer.camera.forward)
-                    session.addSample(hit.position, pressure: pressure)
+            if heldSamples != nil {
+                heldSamples?.append((point, pressure))
+                if let first = heldSamples?.first, hypot(point.x - first.point.x, point.y - first.point.y) > Self.tapSlop {
+                    beginHeldStroke()
                 }
-            } else if let hit = session.raycast(origin: ray.origin, direction: ray.direction) {
-                session.addSample(hit.position, pressure: pressure)
+            } else {
+                sculptSample(at: point, pressure: pressure)
             }
         }
         showCursor(at: touch.preciseLocation(in: self))
         setNeedsDisplay()
+    }
+
+    /// Starts the held finger stroke and replays what it held.
+    private func beginHeldStroke() {
+        guard let held = heldSamples else { return }
+        heldSamples = nil
+        session.beginStroke()
+        for sample in held { sculptSample(at: sample.point, pressure: sample.pressure) }
+    }
+
+    private func sculptSample(at point: CGPoint, pressure: Float) {
+        guard let renderer else { return }
+        let ray = renderer.camera.ray(through: point, viewSize: bounds.size)
+        if session.brush == .grab {
+            // Grab drags along a plane facing the camera through the first hit,
+            // because the surface under the pencil moves with the stroke.
+            if let plane = grabPlane {
+                let denom = simd_dot(ray.direction, plane.normal)
+                guard abs(denom) > 1e-6 else { return }
+                let t = simd_dot(plane.point - ray.origin, plane.normal) / denom
+                session.addSample(ray.origin + ray.direction * t, pressure: pressure)
+            } else if let hit = session.raycast(origin: ray.origin, direction: ray.direction) {
+                grabPlane = (hit.position, -renderer.camera.forward)
+                session.addSample(hit.position, pressure: pressure)
+            }
+        } else if let hit = session.raycast(origin: ray.origin, direction: ray.direction) {
+            session.addSample(hit.position, pressure: pressure)
+        }
     }
 
     private static func pressure(of touch: UITouch) -> Float {

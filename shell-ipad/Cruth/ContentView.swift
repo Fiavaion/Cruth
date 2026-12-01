@@ -8,7 +8,9 @@ struct ContentView: View {
     @State private var showPrintCheck = false
     @State private var diagnosticsFiles: [URL] = []
     @State private var sharingDiagnostics = false
-    @State private var confirmingNewSculpt = false
+    @State private var newSculptShape: StartShape?
+    @State private var showGestures = false
+    @State private var showAbout = false
     @AppStorage("leftHanded") private var leftHanded = false
     @Environment(\.scenePhase) private var scenePhase
 
@@ -18,25 +20,46 @@ struct ContentView: View {
                 .ignoresSafeArea()
                 .accessibilityIdentifier("viewport")
 
-            HStack(alignment: .center) {
-                if leftHanded {
-                    sidePanel
+            if session.hideInterface {
+                // Hide Interface keeps one way back on screen, so nobody is stranded.
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button { session.hideInterface = false } label: {
+                            Label("Show Interface", systemImage: "rectangle.on.rectangle")
+                                .labelStyle(.iconOnly)
+                                .font(.title3)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .accessibilityLabel("Show Interface")
+                        .accessibilityIdentifier("showInterfaceButton")
+                    }
                     Spacer()
-                    if session.mode == .sculpt { BrushPalette(session: session) }
-                } else {
-                    if session.mode == .sculpt { BrushPalette(session: session) }
-                    Spacer()
-                    sidePanel
                 }
-            }
-            .padding(.horizontal, 12)
+                .padding(12)
+            } else {
+                HStack(alignment: .center) {
+                    if leftHanded {
+                        sidePanel
+                        Spacer()
+                        if session.mode == .sculpt { BrushPalette(session: session) }
+                    } else {
+                        if session.mode == .sculpt { BrushPalette(session: session) }
+                        Spacer()
+                        sidePanel
+                    }
+                }
+                .padding(.horizontal, 12)
 
-            VStack {
-                topBar
-                Spacer()
-                statusBar
+                VStack {
+                    topBar
+                    Spacer()
+                    statusBar
+                }
+                .padding(12)
             }
-            .padding(12)
 
             if session.isBusy {
                 ProgressView(session.busyLabel)
@@ -61,21 +84,32 @@ struct ContentView: View {
         .sheet(isPresented: $sharingDiagnostics) {
             ShareSheet(items: diagnosticsFiles)
         }
-        .alert("Start a new sculpt?", isPresented: $confirmingNewSculpt) {
-            Button("New Sculpt", role: .destructive) { session.newSculpt() }
+        .sheet(isPresented: $showGestures) { GesturesView() }
+        .sheet(isPresented: $showAbout) { AboutView() }
+        .alert("Start a new \(newSculptShape?.title.lowercased() ?? "") sculpt?",
+               isPresented: Binding(get: { newSculptShape != nil }, set: { if !$0 { newSculptShape = nil } }),
+               presenting: newSculptShape) { shape in
+            Button("New Sculpt", role: .destructive) { session.newSculpt(shape) }
                 .accessibilityIdentifier("newSculptConfirmButton")
             Button("Cancel", role: .cancel) {}
-        } message: {
+        } message: { _ in
             Text("The current sculpt and its autosave are discarded. Export it first to keep it.")
         }
         .onChange(of: scenePhase) { _, phase in session.scenePhaseChanged(to: phase) }
+        .onAppear { TouchIndicator.shared.isEnabled = session.showTouches }
+        .onChange(of: session.showTouches) { _, on in TouchIndicator.shared.isEnabled = on }
     }
 
     private var topBar: some View {
         HStack(spacing: 8) {
             Menu {
-                Button("New Sculpt", systemImage: "circle.dashed") { confirmingNewSculpt = true }
-                    .accessibilityIdentifier("newSculptButton")
+                Menu("New Sculpt", systemImage: "circle.dashed") {
+                    ForEach(StartShape.allCases) { shape in
+                        Button(shape.title, systemImage: shape.symbol) { newSculptShape = shape }
+                            .accessibilityIdentifier("newSculpt.\(shape.rawValue)")
+                    }
+                }
+                .accessibilityIdentifier("newSculptButton")
                 Button("Import…", systemImage: "square.and.arrow.down") { importing = true }
                 Menu("Export", systemImage: "square.and.arrow.up") {
                     ForEach(MeshFileFormat.allCases) { format in
@@ -97,6 +131,17 @@ struct ContentView: View {
                 }
                 Divider()
                 Toggle("Left-Handed Layout", isOn: $leftHanded)
+                Section("Recording") {
+                    Toggle("Show Touches", systemImage: "hand.tap", isOn: $session.showTouches)
+                        .accessibilityIdentifier("showTouchesToggle")
+                    Toggle("Hide Interface", systemImage: "rectangle.dashed", isOn: $session.hideInterface)
+                        .accessibilityIdentifier("hideInterfaceToggle")
+                }
+                Divider()
+                Button("Gestures & Tips", systemImage: "hand.draw") { showGestures = true }
+                    .accessibilityIdentifier("gesturesButton")
+                Button("About Cruth", systemImage: "info.circle") { showAbout = true }
+                    .accessibilityIdentifier("aboutButton")
                 Button("Share Diagnostics…", systemImage: "stethoscope") {
                     diagnosticsFiles = Diagnostics.shared.snapshot(summary: session.diagnosticsSummary())
                     sharingDiagnostics = true
@@ -121,6 +166,7 @@ struct ContentView: View {
             Spacer()
 
             displayMenu
+            viewMenu
 
             // Everything here edits or reads the document, which a background
             // command owns while busy.
@@ -183,6 +229,30 @@ struct ContentView: View {
             Label("Display", systemImage: "circle.lefthalf.filled")
         }
         .accessibilityIdentifier("displayMenu")
+    }
+
+    /// Camera presets and projection. The viewport keeps its last frame while a
+    /// command runs, so these wait for it.
+    private var viewMenu: some View {
+        Menu {
+            Button("Frame All", systemImage: "viewfinder") { session.requestView(nil) }
+                .accessibilityIdentifier("view.frameAll")
+            Divider()
+            ForEach(ViewPreset.allCases) { preset in
+                Button(preset.title) { session.requestView(preset) }
+                    .accessibilityIdentifier("view.\(preset.rawValue)")
+            }
+            Divider()
+            Picker("Projection", selection: $session.orthographic) {
+                Text("Perspective").tag(false).accessibilityIdentifier("projection.perspective")
+                Text("Orthographic").tag(true).accessibilityIdentifier("projection.orthographic")
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label("View", systemImage: "camera.viewfinder")
+        }
+        .disabled(session.isBusy)
+        .accessibilityIdentifier("viewMenu")
     }
 
     /// Multires, voxel remesh and decimation (PRD S-01, S-02, S-04).
@@ -280,6 +350,7 @@ struct BrushPalette: View {
 
 struct BrushSettingsPanel: View {
     @ObservedObject var session: SculptSession
+    @State private var showAdvanced = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -288,15 +359,66 @@ struct BrushSettingsPanel: View {
             labeledSlider("Strength", value: $session.strength, range: 0.0...1.0)
             Toggle("Invert", isOn: $session.invert)
             Toggle("Mirror X", isOn: $session.symmetryX)
+                .accessibilityIdentifier("symmetryXToggle")
             Toggle("Pressure → Size", isOn: $session.pressureSize)
             Toggle("Finger Sculpting", isOn: $session.fingerSculpting)
                 .accessibilityIdentifier("fingerSculptingToggle")
+            Button { withAnimation(.snappy) { showAdvanced.toggle() } } label: {
+                HStack {
+                    Text("Symmetry & Falloff")
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .rotationEffect(.degrees(showAdvanced ? 90 : 0))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(showAdvanced ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("brushAdvancedButton")
+            if showAdvanced { advanced }
         }
         .toggleStyle(.switch)
         .font(.subheadline)
         .frame(width: 220)
         .padding(12)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    /// Mirror Y and Z, radial copies and falloff: what CruthBrush offers beyond the basics.
+    private var advanced: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Mirror Y", isOn: $session.symmetryY)
+                .accessibilityIdentifier("symmetryYToggle")
+            Toggle("Mirror Z", isOn: $session.symmetryZ)
+                .accessibilityIdentifier("symmetryZToggle")
+            HStack {
+                Text("Radial")
+                Spacer()
+                Picker("Radial", selection: $session.radialCount) {
+                    Text("Off").tag(1)
+                    ForEach(2...16, id: \.self) { Text("\($0)×").tag($0) }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("radialCountPicker")
+            }
+            Picker("Radial axis", selection: $session.radialAxis) {
+                ForEach(Axis.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(session.radialCount == 1)
+            .accessibilityLabel("Radial axis")
+            .accessibilityIdentifier("radialAxisPicker")
+            HStack {
+                Text("Falloff")
+                Spacer()
+                Picker("Falloff", selection: $session.falloff) {
+                    ForEach(BrushFalloff.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("falloffPicker")
+            }
+        }
     }
 
     private func labeledSlider(_ title: String, value: Binding<Float>, range: ClosedRange<Float>) -> some View {

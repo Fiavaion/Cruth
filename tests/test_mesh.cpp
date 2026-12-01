@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <numbers>
 
+#include "cruth/cruth.h"
 #include "cruth/half_edge.hpp"
 #include "cruth/mesh_io.hpp"
 #include "cruth/primitives.hpp"
@@ -24,6 +25,45 @@ TEST(cube_is_closed_and_outward) {
     CHECK_EQ(r.shells, 1u);
     // Every face normal points away from the centre.
     for (std::size_t f = 0; f < cube.face_count(); ++f) CHECK(dot(cube.face_normal(f), cube.face_centroid(f)) > 0);
+}
+
+TEST(dense_cube_is_closed_outward_and_keeps_its_box) {
+    for (int n : {1, 2, 7, 40}) {
+        const Mesh cube = make_dense_cube(n, 2.0f);
+        CHECK_EQ(cube.vertex_count(), 6u * std::size_t(n) * n + 2);
+        CHECK_EQ(cube.face_count(), 6u * std::size_t(n) * n);
+        // Shared vertices along every edge: the half-edge build only succeeds on a manifold mesh.
+        auto he = HalfEdgeMesh::build(cube);
+        REQUIRE(he.is_ok());
+        for (Index h = 0; h < he.value().half_edges.size(); ++h) CHECK(!he.value().is_boundary(h));
+        const Bounds b = cube.bounds();
+        CHECK_NEAR(b.lo.x, -1.0, 1e-6);
+        CHECK_NEAR(b.lo.y, -1.0, 1e-6);
+        CHECK_NEAR(b.lo.z, -1.0, 1e-6);
+        CHECK_NEAR(b.hi.x, 1.0, 1e-6);
+        CHECK_NEAR(b.hi.y, 1.0, 1e-6);
+        CHECK_NEAR(b.hi.z, 1.0, 1e-6);
+        // Watertight with a positive volume of 8 means every face winds outward.
+        PrintReport r = check_printability(cube);
+        CHECK(r.watertight());
+        CHECK_EQ(r.shells, 1u);
+        CHECK_NEAR(r.volume, 8.0, 1e-4);
+        CHECK_NEAR(r.surface_area, 24.0, 1e-4);
+        for (std::size_t f = 0; f < cube.face_count(); ++f) CHECK(dot(cube.face_normal(f), cube.face_centroid(f)) > 0);
+    }
+    // Every vertex lies on the box surface, so subdividing rounds off only the outer ring.
+    const Mesh cube = make_dense_cube(8, 2.0f);
+    for (const Vec3& p : cube.positions) {
+        CHECK_NEAR(std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)}), 1.0, 1e-6);
+    }
+
+    // The C API's New Sculpt cube.
+    CruthDocument* doc = nullptr;
+    CHECK(cruth_document_create_cube(40, 0.0f, &doc) == CRUTH_ERROR_INVALID_ARGUMENT);
+    REQUIRE(cruth_document_create_cube(40, 2.0f, &doc) == CRUTH_OK);
+    CHECK_EQ(cruth_document_vertex_count(doc), 9602u);
+    CHECK_EQ(cruth_document_triangle_count(doc), 19200u);
+    cruth_document_destroy(doc);
 }
 
 TEST(unique_edges_are_polygon_edges_counted_once) {

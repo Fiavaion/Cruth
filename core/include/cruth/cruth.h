@@ -116,6 +116,9 @@ CruthBrush cruth_brush_default(CruthBrushType type);
 /* Documents -------------------------------------------------------------- */
 
 CruthStatus cruth_document_create_sphere(int32_t levels, float radius, CruthDocument** out);
+/* A cube of edge `size` with divisions × divisions quads per side (1..512), so it
+ * keeps its box shape under sculpting and subdivision. */
+CruthStatus cruth_document_create_cube(int32_t divisions, float size, CruthDocument** out);
 CruthStatus cruth_document_create_plane(int32_t divisions, float size, CruthDocument** out);
 CruthStatus cruth_document_load(const char* path, CruthDocument** out);
 CruthStatus cruth_document_save(const CruthDocument* doc, const char* path);
