@@ -93,6 +93,70 @@ enum RetopoTool: String, CaseIterable, Identifiable {
     }
 }
 
+/// Starting shapes for New Sculpt.
+enum StartShape: String, CaseIterable, Identifiable {
+    case sphere, cube
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var symbol: String { self == .sphere ? "circle" : "cube" }
+}
+
+/// How a brush fades from its centre to its rim, mapped onto the core's C enum.
+enum BrushFalloff: String, CaseIterable, Identifiable {
+    case smooth, sphere, linear, sharp, constant
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+
+    var core: CruthFalloff {
+        switch self {
+        case .smooth: return CRUTH_FALLOFF_SMOOTH
+        case .sphere: return CRUTH_FALLOFF_SPHERE
+        case .linear: return CRUTH_FALLOFF_LINEAR
+        case .sharp: return CRUTH_FALLOFF_SHARP
+        case .constant: return CRUTH_FALLOFF_CONSTANT
+        }
+    }
+}
+
+/// World axes, numbered as the core's radial_axis.
+enum Axis: Int, CaseIterable, Identifiable {
+    case x, y, z
+    var id: Int { rawValue }
+    var title: String { ["X", "Y", "Z"][rawValue] }
+}
+
+/// The View menu's fixed directions. Front looks along -Z, so the default sphere's
+/// +Z side faces the viewer.
+enum ViewPreset: String, CaseIterable, Identifiable {
+    case front, back, left, right, top, bottom
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+
+    var yaw: Float {
+        switch self {
+        case .front, .top, .bottom: return 0
+        case .back: return .pi
+        case .left: return -.pi / 2
+        case .right: return .pi / 2
+        }
+    }
+
+    var pitch: Float {
+        switch self {
+        case .top: return .pi / 2
+        case .bottom: return -.pi / 2
+        default: return 0
+        }
+    }
+}
+
+/// A View menu request for the viewport: a preset, or nil for Frame All. The
+/// serial makes a repeat of the same request a change the viewport sees.
+struct ViewRequest: Equatable {
+    var preset: ViewPreset?
+    var serial: Int
+}
+
 enum MeshFileFormat: String, CaseIterable, Identifiable {
     case obj, stl, ply
     var id: String { rawValue }
@@ -122,8 +186,42 @@ final class SculptSession: ObservableObject {
     @Published var radius: Float = 0.12
     @Published var strength: Float = 0.5
     @Published var invert = false
-    @Published var symmetryX = true
     @Published var pressureSize = false
+
+    // Symmetry and falloff, remembered between launches (see remember(_:_:)).
+    @Published var symmetryX = true {
+        didSet { if symmetryX != oldValue { remember(symmetryX, Self.symmetryXKey, "Mirror X") } }
+    }
+    @Published var symmetryY = false {
+        didSet { if symmetryY != oldValue { remember(symmetryY, Self.symmetryYKey, "Mirror Y") } }
+    }
+    @Published var symmetryZ = false {
+        didSet { if symmetryZ != oldValue { remember(symmetryZ, Self.symmetryZKey, "Mirror Z") } }
+    }
+    /// Radial copies of each dab round radialAxis; 1 is off.
+    @Published var radialCount = 1 {
+        didSet { if radialCount != oldValue { remember(radialCount, Self.radialCountKey, "Radial") } }
+    }
+    @Published var radialAxis: Axis = .y {
+        didSet { if radialAxis != oldValue { remember(radialAxis.rawValue, Self.radialAxisKey, "Radial axis") } }
+    }
+    @Published var falloff: BrushFalloff = .smooth {
+        didSet { if falloff != oldValue { remember(falloff.rawValue, Self.falloffKey, "Falloff") } }
+    }
+
+    // Recording aids, remembered between launches.
+    @Published var showTouches = false {
+        didSet { if showTouches != oldValue { remember(showTouches, Self.showTouchesKey, "Show Touches") } }
+    }
+    @Published var hideInterface = false {
+        didSet { if hideInterface != oldValue { remember(hideInterface, Self.hideInterfaceKey, "Hide Interface") } }
+    }
+
+    // View menu: projection and preset requests for the viewport, which owns the camera.
+    @Published var orthographic = false {
+        didSet { if orthographic != oldValue { Log.input.info("Projection \(orthographic ? "orthographic" : "perspective")") } }
+    }
+    @Published private(set) var viewRequest = ViewRequest(preset: nil, serial: 0)
     @Published var fingerSculpting = false {
         didSet { if fingerSculpting != oldValue { Log.input.info("Finger sculpting \(fingerSculpting ? "on" : "off")") } }
     }
@@ -154,6 +252,14 @@ final class SculptSession: ObservableObject {
         let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
         return arguments[shadingKey] != nil || arguments[wireframeKey] != nil
     }()
+    private static let symmetryXKey = "brushSymmetryX"
+    private static let symmetryYKey = "brushSymmetryY"
+    private static let symmetryZKey = "brushSymmetryZ"
+    private static let radialCountKey = "brushRadialCount"
+    private static let radialAxisKey = "brushRadialAxis"
+    private static let falloffKey = "brushFalloff"
+    private static let showTouchesKey = "showTouches"
+    private static let hideInterfaceKey = "hideInterface"
     /// True while a long command runs off the main thread; input is ignored meanwhile.
     @Published private(set) var isBusy = false
     @Published private(set) var busyLabel = ""
@@ -194,6 +300,14 @@ final class SculptSession: ObservableObject {
         let defaults = UserDefaults.standard
         shading = defaults.string(forKey: Self.shadingKey).flatMap(ShadingMode.init(rawValue:)) ?? .lit
         wireframe = defaults.bool(forKey: Self.wireframeKey)
+        symmetryX = defaults.object(forKey: Self.symmetryXKey) as? Bool ?? true
+        symmetryY = defaults.bool(forKey: Self.symmetryYKey)
+        symmetryZ = defaults.bool(forKey: Self.symmetryZKey)
+        radialCount = min(max(defaults.object(forKey: Self.radialCountKey) as? Int ?? 1, 1), 16)
+        radialAxis = (defaults.object(forKey: Self.radialAxisKey) as? Int).flatMap(Axis.init(rawValue:)) ?? .y
+        falloff = defaults.string(forKey: Self.falloffKey).flatMap(BrushFalloff.init(rawValue:)) ?? .smooth
+        showTouches = defaults.bool(forKey: Self.showTouchesKey)
+        hideInterface = defaults.bool(forKey: Self.hideInterfaceKey)
         autosaveStore.prepare()
         if !restoreAutosave() { loadDefaultSphere() }
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -216,6 +330,20 @@ final class SculptSession: ObservableObject {
         guard !Self.displayPinned else { return }
         UserDefaults.standard.set(shading.rawValue, forKey: Self.shadingKey)
         UserDefaults.standard.set(wireframe, forKey: Self.wireframeKey)
+    }
+
+    /// Saves one setting. A launch argument for its key (the UI tests pass them)
+    /// overrides the saved value, so a change made then is not saved either.
+    private func remember(_ value: Any, _ key: String, _ name: String) {
+        Log.input.info("\(name) \(String(describing: value))")
+        guard UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)[key] == nil else { return }
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
+    /// Asks the viewport for a preset direction, or nil to frame the model as at launch.
+    func requestView(_ preset: ViewPreset?) {
+        Log.input.info("View \(preset?.title ?? "Frame All")")
+        viewRequest = ViewRequest(preset: preset, serial: viewRequest.serial + 1)
     }
 
     // MARK: Modes, guides and retopology
@@ -405,10 +533,10 @@ final class SculptSession: ObservableObject {
 
     // MARK: Documents
 
-    /// Starts over on the default sphere and deletes the autosave.
-    func newSculpt() {
+    /// Starts over on a fresh shape and deletes the autosave.
+    func newSculpt(_ shape: StartShape) {
         guard !isBusy else { return }
-        Log.session.info("New sculpt")
+        Log.session.info("New sculpt: \(shape.title)")
         if mode == .retopo { cancelRetopo() }
         guideStrokes.removeAll()  // they described the old surface
         if inStroke { endStroke() }
@@ -417,7 +545,7 @@ final class SculptSession: ObservableObject {
         // A write still queued would bring the deleted autosave back.
         waitForAutosave()
         autosaveStore.clear()
-        loadDefaultSphere()
+        if shape == .cube { loadCube() } else { loadDefaultSphere() }
         dirty = false
         dirtySince = nil
         savePending = false
@@ -428,6 +556,13 @@ final class SculptSession: ObservableObject {
     private func loadDefaultSphere() {
         var doc: OpaquePointer?
         let status = cruth_document_create_sphere(5, 1.0, &doc)
+        replace(with: doc, status: status)
+    }
+
+    /// 40 x 40 quads per side: about the sphere's density over a similar size.
+    private func loadCube() {
+        var doc: OpaquePointer?
+        let status = cruth_document_create_cube(40, 2.0, &doc)
         replace(with: doc, status: status)
     }
 
@@ -590,7 +725,11 @@ final class SculptSession: ObservableObject {
         b.strength = strength
         b.invert = invert
         b.pressure_affects_radius = pressureSize
-        b.symmetry = symmetryX ? UInt32(CRUTH_SYMMETRY_X) : 0
+        b.symmetry = (symmetryX ? UInt32(CRUTH_SYMMETRY_X) : 0) | (symmetryY ? UInt32(CRUTH_SYMMETRY_Y) : 0)
+            | (symmetryZ ? UInt32(CRUTH_SYMMETRY_Z) : 0)
+        b.radial_count = Int32(radialCount)
+        b.radial_axis = Int32(radialAxis.rawValue)
+        b.falloff = falloff.core
         return b
     }
 

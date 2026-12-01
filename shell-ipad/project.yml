@@ -40,6 +40,36 @@ targets:
       - path: ../third_party/mikktspace/mikktspace.c
         group: ThirdParty/MikkTSpace
         compilerFlags: ["-w"]
+      # Licence texts for About Cruth: Cruth's own, the third-party notices, and
+      # the licences the app must carry for the code it includes. Two of them
+      # are called LICENSE.txt, so each goes into its own Licenses/ subfolder.
+      - path: ../LICENSE
+        group: Licenses
+        buildPhase: resources
+      - path: ../THIRD_PARTY_NOTICES.md
+        group: Licenses
+        buildPhase: resources
+      - path: ../third_party/quadriflow/LICENSE.txt
+        group: Licenses
+        buildPhase:
+          copyFiles: {destination: resources, subpath: Licenses/QuadriFlow}
+      - path: ../third_party/lemon/LICENSE
+        group: Licenses
+        buildPhase:
+          copyFiles: {destination: resources, subpath: Licenses/LEMON}
+      - path: ../third_party/eigen/COPYING.MPL2
+        group: Licenses
+        buildPhase:
+          copyFiles: {destination: resources, subpath: Licenses/Eigen}
+      # PCG32 (inside QuadriFlow) is Apache-2.0; Eigen ships that licence's full text.
+      - path: ../third_party/eigen/COPYING.APACHE
+        group: Licenses
+        buildPhase:
+          copyFiles: {destination: resources, subpath: Licenses/PCG32}
+      - path: ../third_party/mikktspace/LICENSE.txt
+        group: Licenses
+        buildPhase:
+          copyFiles: {destination: resources, subpath: Licenses/MikkTSpace}
     # Signing for device builds: Signing.xcconfig optionally includes the
     # git-ignored Signing.local.xcconfig with your DEVELOPMENT_TEAM and
     # CRUTH_BUNDLE_ID (docs/SETUP.md). Simulator builds need neither.
