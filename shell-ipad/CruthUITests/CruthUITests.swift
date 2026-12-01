@@ -647,6 +647,110 @@ final class CruthUITests: XCTestCase {
         XCTAssertGreaterThan(waitForViewportChange(from: lit, threshold: 0.05), 0.05, "Normals did not apply in Retopo")
     }
 
+    // MARK: UV and bake
+
+    func testUVSeamStrokeAddsSeamsAndTwoFingerTapUndoes() {
+        let seams = openUV()
+        drag(from: CGVector(dx: 0.4, dy: 0.5), to: CGVector(dx: 0.6, dy: 0.5))
+        waitFor(seams, "label != '0 seams'", timeout: 10,
+                "a finger stroke over the model added no seams (message: \(statusMessage()))")
+        XCTAssertGreaterThan(leadingNumber(seams), 3, "the stroke should follow several edges")
+        XCTAssertTrue(app.buttons["clearSeamsButton"].isEnabled)
+
+        // Both fingers land on the model: an undo, never a seam tap.
+        viewport.twoFingerTap()
+        waitFor(seams, "label == '0 seams'", timeout: 10, "two-finger tap did not undo the seam stroke")
+        XCTAssertEqual(vertexCount(), initialVertices, "seam edits must not touch the mesh")
+    }
+
+    func testUVEraseRemovesPaintedSeamsAndUndoBringsThemBack() {
+        let seams = openUV()
+        drag(from: CGVector(dx: 0.4, dy: 0.5), to: CGVector(dx: 0.6, dy: 0.5))
+        waitFor(seams, "label != '0 seams'", timeout: 10, "the seam stroke added no seams")
+        let painted = seams.label
+
+        app.segmentedControls["seamToolPicker"].buttons["Erase"].tap()
+        drag(from: CGVector(dx: 0.4, dy: 0.5), to: CGVector(dx: 0.6, dy: 0.5))
+        waitFor(seams, "label != %@", painted, timeout: 10, "erasing along the seams removed none")
+        XCTAssertLessThan(leadingNumber(seams), Int(painted.prefix { $0.isNumber }) ?? 0)
+
+        undoButton.tap()
+        waitFor(seams, "label == %@", painted, timeout: 10, "undo did not bring the erased seams back")
+        app.buttons["clearSeamsButton"].tap()
+        waitFor(seams, "label == '0 seams'", timeout: 10, "Clear Seams left seams behind")
+        undoButton.tap()
+        waitFor(seams, "label == %@", painted, timeout: 10, "undo did not bring the cleared seams back")
+    }
+
+    func testUVUnwrapShowsChartsLayoutAndChecker() {
+        _ = openUV()
+        let stats = app.staticTexts["unwrapStats"]
+        XCTAssertEqual(stats.label, "No UVs yet")
+        let checker = app.buttons["uvSurface.checker"]
+        XCTAssertFalse(checker.isEnabled, "the checker is offered before there are UVs")
+        let plain = viewportPixels()
+
+        XCTAssertGreaterThan(unwrapInUV(), 0)
+        checker.tap()
+        XCTAssertGreaterThan(waitForViewportChange(from: plain, threshold: 0.03), 0.03, "the checker did not draw")
+
+        let layout = app.buttons["uvLayoutButton"]
+        waitFor(layout, "isEnabled == true", timeout: 10, "the layout thumbnail was never drawn")
+        layout.tap()
+        XCTAssertTrue(app.images["uvLayoutLarge"].waitForExistence(timeout: 10), "the large layout did not open")
+        app.buttons["uvLayoutDone"].tap()
+        waitFor(app.images["uvLayoutLarge"], "exists == false", timeout: 10, "Done did not close the layout")
+
+        // A seam painted after the unwrap leaves the UVs as they were, but stale.
+        drag(from: CGVector(dx: 0.5, dy: 0.38), to: CGVector(dx: 0.5, dy: 0.62))
+        let stale = app.descendants(matching: .any)["uvStaleWarning"]
+        XCTAssertTrue(stale.waitForExistence(timeout: 10), "a seam after the unwrap did not mark the UVs stale")
+        XCTAssertTrue(checker.isSelected, "a seam edit dropped the checker")
+    }
+
+    func testUVBakeOfDetailLevelsPreviewsTheSculptAndLeavingRestoresTheLevel() {
+        for _ in 0..<2 {
+            let before = statusCounts.label
+            app.buttons["topologyMenu"].tap()
+            let item = app.buttons["Subdivide (Add Level)"].firstMatch
+            XCTAssertTrue(item.waitForExistence(timeout: 10))
+            item.tap()
+            waitFor(statusCounts, "label != %@", before, timeout: 120, "Subdivide did not add a level")
+        }
+        let level = app.staticTexts["levelLabel"]
+        XCTAssertEqual(level.label, "L2/2")
+        setFingerSculpting(true)
+        drag(from: CGVector(dx: 0.42, dy: 0.5), to: CGVector(dx: 0.58, dy: 0.5))
+        waitFor(undoButton, "isEnabled == true", timeout: 10, "the stroke at the top level did not sculpt")
+
+        selectMode("UV")
+        waitFor(level, "label == 'L0/2'", timeout: 30, "UV mode did not show level 0")
+        XCTAssertGreaterThan(unwrapInUV(), 0)
+        let report = bakeInUV(size: 1024)
+        XCTAssertFalse(app.staticTexts["bakeSelfNote"].exists, "a model with detail levels baked as one level")
+        XCTAssertTrue(report.label.hasPrefix("Baked 1024 px"), "unexpected report: \(report.label)")
+
+        let plain = viewportPixels()
+        app.buttons["uvSurface.baked"].tap()
+        XCTAssertGreaterThan(waitForViewportChange(from: plain, threshold: 0.004), 0.004,
+                             "the baked preview looks like the plain low-poly")
+        app.buttons["uvSurface.plain"].tap()
+        XCTAssertLessThan(waitForViewportMatch(plain), 0.002, "Plain did not come back unchanged")
+
+        selectMode("Sculpt")
+        waitFor(level, "label == 'L2/2'", timeout: 30, "leaving UV mode did not return to level 2")
+    }
+
+    func testUVBakeOfOneLevelExplainsThereIsNoDetailToCapture() {
+        _ = openUV()
+        XCTAssertGreaterThan(unwrapInUV(), 0)
+        _ = bakeInUV(size: 1024)
+        let note = app.staticTexts["bakeSelfNote"]
+        XCTAssertTrue(note.waitForExistence(timeout: 10), "a one-level bake gave no explanation")
+        XCTAssertTrue(note.label.contains("one detail level"), "unexpected note: \(note.label)")
+        XCTAssertTrue(app.buttons["exportBakedAssetButton"].isEnabled, "the bake cannot be exported")
+    }
+
     // MARK: Diagnostics
 
     func testShareDiagnosticsOpensTheShareSheet() {
@@ -842,6 +946,40 @@ final class CruthUITests: XCTestCase {
         XCTAssertTrue(button.waitForExistence(timeout: 10), "retopo tool '\(tool)' not found", file: file, line: line)
         button.tap()
         waitFor(button, "isSelected == true", timeout: 5, "retopo tool '\(tool)' not selected", file: file, line: line)
+    }
+
+    /// Finger input on, UV mode; returns the seam count label.
+    private func openUV(file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        setFingerSculpting(true, file: file, line: line)
+        selectMode("UV", file: file, line: line)
+        let seams = app.staticTexts["seamCount"]
+        XCTAssertTrue(seams.waitForExistence(timeout: 10), "the UV panel did not open", file: file, line: line)
+        XCTAssertEqual(seams.label, "0 seams", file: file, line: line)
+        return seams
+    }
+
+    /// Taps Unwrap in the UV panel; returns the chart count it reports.
+    private func unwrapInUV(file: StaticString = #filePath, line: UInt = #line) -> Int {
+        let stats = app.staticTexts["unwrapStats"]
+        app.buttons["unwrapButton"].tap()
+        waitFor(stats, "label CONTAINS ' charts'", timeout: 120,
+                "Unwrap reported no charts (message: \(statusMessage()))", file: file, line: line)
+        return leadingNumber(stats)
+    }
+
+    /// Picks a texture size and bakes; returns the report line.
+    private func bakeInUV(size: Int, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        app.segmentedControls["bakeSizePicker"].buttons["\(size)"].tap()
+        app.buttons["bakeButton"].tap()
+        let report = app.staticTexts["bakeReport"]
+        XCTAssertTrue(report.waitForExistence(timeout: 300), "the bake did not finish (message: \(statusMessage()))",
+                      file: file, line: line)
+        return report
+    }
+
+    /// "12 seams" -> 12
+    private func leadingNumber(_ element: XCUIElement) -> Int {
+        Int(element.label.prefix { $0.isNumber }) ?? -1
     }
 
     /// A single finger tap on the viewport at a normalised point.

@@ -5,6 +5,9 @@ import simd
 /// wireframe of its polygon edges on top. Vertex data is re-copied from the
 /// core only when its geometry revision changes, into one of three buffers so
 /// the CPU never writes a buffer the GPU is still reading.
+///
+/// In UV mode the base mesh can instead draw de-indexed from its UV corners,
+/// with a UV checker or with the baked normal and AO maps.
 final class Renderer: NSObject, MTKViewDelegate {
     private struct Uniforms {
         var viewProjection: float4x4
@@ -44,6 +47,25 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var edgeKey: TopologyKey?
     private var framedGeneration = -1
     private var frameIndex = 0
+
+    // UV mode surfaces. The corner buffer is replaced, never rewritten, when the
+    // UVs or the geometry change, so a frame in flight keeps the one it drew from.
+    private let checkerPipeline: MTLRenderPipelineState
+    private let bakedPipeline: MTLRenderPipelineState
+    private let mapSampler: MTLSamplerState
+    private let whiteTexture: MTLTexture
+    private struct CornerKey: Equatable {
+        var uv: UVIdentity
+        var geometry: UInt64
+    }
+    private var cornerBuffer: MTLBuffer?
+    private var cornerCount = 0
+    private var cornerKey: CornerKey?
+    private var bakedMaps: (serial: Int, normal: MTLTexture?, ao: MTLTexture?)?
+    fileprivate struct BakedFlags {
+        var hasNormal: UInt32
+        var hasAO: UInt32
+    }
 
     init?(view: MTKView, session: SculptSession) {
         guard let device = view.device,
@@ -85,7 +107,31 @@ final class Renderer: NSObject, MTKViewDelegate {
                                               blended: true),
               let depthState = makeDepthState(.less, write: true),
               let unoccludedState = makeDepthState(.always, write: false),
-              let wireDepthState = makeDepthState(.lessEqual, write: false) else { return nil }
+              let wireDepthState = makeDepthState(.lessEqual, write: false),
+              let checkerPipeline = makePipeline("UV checker", vertex: "uv_vertex", fragment: "checker_fragment",
+                                                 blended: false),
+              let bakedPipeline = makePipeline("Baked preview", vertex: "uv_vertex", fragment: "baked_fragment",
+                                               blended: false) else { return nil }
+
+        // Mipmaps reach two levels down only: the bake dilates a few texels past
+        // each chart, and coarser levels would blend in the background.
+        let sampler = MTLSamplerDescriptor()
+        sampler.minFilter = .linear
+        sampler.magFilter = .linear
+        sampler.mipFilter = .linear
+        sampler.lodMaxClamp = 2
+        sampler.sAddressMode = .clampToEdge
+        sampler.tAddressMode = .clampToEdge
+        let white = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1,
+                                                             mipmapped: false)
+        guard let mapSampler = device.makeSamplerState(descriptor: sampler),
+              let whiteTexture = device.makeTexture(descriptor: white) else { return nil }
+        let texel: [UInt8] = [255, 255, 255, 255]
+        whiteTexture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: texel, bytesPerRow: 4)
+        self.checkerPipeline = checkerPipeline
+        self.bakedPipeline = bakedPipeline
+        self.mapSampler = mapSampler
+        self.whiteTexture = whiteTexture
 
         self.device = device
         self.queue = queue
@@ -120,10 +166,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         let key = TopologyKey(generation: session.documentGeneration,
                               revision: cruth_document_topology_revision(document))
         let shading = session.shading
-        let wireframe = session.wireframe
+        // Seams are painted along the base edges, so UV mode always shows them.
+        let uvMode = session.mode == .uv
+        let wireframe = session.wireframe || uvMode
         syncTopology(document, key: key)
         if wireframe { syncEdges(document, key: key) }
         syncVertices(document, slot: slot)
+        let surface = uvMode ? uvSurfaceDraw(document) : nil
 
         guard indexCount > 0,
               let vertexBuffer = vertexBuffers[slot],
@@ -140,24 +189,37 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         var uniforms = Uniforms(viewProjection: camera.viewProjection, view: camera.viewMatrix)
         let drawWire = wireframe && edgeIndexCount > 0 && edgeBuffer != nil
-        encoder.setRenderPipelineState(shadingPipelines[shading]!)
-        encoder.setDepthStencilState(shading == .xray ? unoccludedState : depthState)
+        // The UV surfaces are opaque whatever the shading mode.
+        let xray = shading == .xray && surface == nil
+        encoder.setRenderPipelineState(surface?.pipeline ?? shadingPipelines[shading]!)
+        encoder.setDepthStencilState(xray ? unoccludedState : depthState)
         // Pushes the surface back a little so the wire, which lies exactly on
         // it, wins the depth test instead of z-fighting.
-        if drawWire && shading != .xray { encoder.setDepthBias(2, slopeScale: 2, clamp: 0) }
+        if drawWire && !xray { encoder.setDepthBias(2, slopeScale: 2, clamp: 0) }
         encoder.setFrontFacing(.counterClockwise)
         encoder.setCullMode(.none)
-        encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-        encoder.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint32,
-                                      indexBuffer: indexBuffer, indexBufferOffset: 0)
+        if let surface {
+            encoder.setVertexBuffer(surface.corners, offset: 0, index: 0)
+            var flags = surface.flags
+            encoder.setFragmentBytes(&flags, length: MemoryLayout<BakedFlags>.stride, index: 0)
+            encoder.setFragmentTexture(surface.normal, index: 0)
+            encoder.setFragmentTexture(surface.ao, index: 1)
+            encoder.setFragmentSamplerState(mapSampler, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: surface.count)
+        } else {
+            encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
+            encoder.drawIndexedPrimitives(type: .triangle, indexCount: indexCount, indexType: .uint32,
+                                          indexBuffer: indexBuffer, indexBufferOffset: 0)
+        }
         if drawWire, let edgeBuffer {
             // Dark lines read on clay and on the mask tint; in X-ray every edge
             // shows, so they are light and faint enough to stack.
-            var color: SIMD4<Float> = shading == .xray ? SIMD4(0.9, 0.95, 1.0, 0.18) : SIMD4(0.04, 0.05, 0.07, 0.55)
+            var color: SIMD4<Float> = xray ? SIMD4(0.9, 0.95, 1.0, 0.18) : SIMD4(0.04, 0.05, 0.07, 0.55)
             encoder.setDepthBias(0, slopeScale: 0, clamp: 0)
             encoder.setRenderPipelineState(wirePipeline)
-            encoder.setDepthStencilState(shading == .xray ? unoccludedState : wireDepthState)
+            encoder.setDepthStencilState(xray ? unoccludedState : wireDepthState)
+            encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
             encoder.setFragmentBytes(&color, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             encoder.drawIndexedPrimitives(type: .line, indexCount: edgeIndexCount, indexType: .uint32,
                                           indexBuffer: edgeBuffer, indexBufferOffset: 0)
@@ -222,6 +284,94 @@ final class Renderer: NSObject, MTKViewDelegate {
         if cruth_document_copy_vertices(document, pointer, floats) == CRUTH_OK {
             vertexRevisions[slot] = revision
         }
+    }
+}
+
+// MARK: UV mode surfaces
+
+private extension Renderer {
+    /// What a UV checker or baked preview draw needs.
+    struct SurfaceDraw {
+        var pipeline: MTLRenderPipelineState
+        var corners: MTLBuffer
+        var count: Int
+        var normal: MTLTexture
+        var ao: MTLTexture
+        var flags: BakedFlags
+    }
+
+    /// The chosen UV surface, or nil for the plain mesh (also while the UVs or
+    /// the bake it needs are missing).
+    func uvSurfaceDraw(_ document: OpaquePointer) -> SurfaceDraw? {
+        let surface = session.uvSurface
+        guard surface != .plain, syncCorners(document), let corners = cornerBuffer else { return nil }
+        if surface == .checker {
+            return SurfaceDraw(pipeline: checkerPipeline, corners: corners, count: cornerCount, normal: whiteTexture,
+                               ao: whiteTexture, flags: BakedFlags(hasNormal: 0, hasAO: 0))
+        }
+        syncBakedMaps()
+        guard let maps = bakedMaps, maps.normal != nil || maps.ao != nil else { return nil }
+        return SurfaceDraw(pipeline: bakedPipeline, corners: corners, count: cornerCount,
+                           normal: maps.normal ?? whiteTexture, ao: maps.ao ?? whiteTexture,
+                           flags: BakedFlags(hasNormal: maps.normal != nil ? 1 : 0, hasAO: maps.ao != nil ? 1 : 0))
+    }
+
+    /// Level 0's UV corners (CRUTH_UV_CORNER_FLOATS each), re-copied when the
+    /// UVs or the geometry change. A failed copy leaves the key unset, so the next
+    /// frame tries again.
+    func syncCorners(_ document: OpaquePointer) -> Bool {
+        guard let identity = session.uvIdentity else { return false }
+        let key = CornerKey(uv: identity, geometry: cruth_document_geometry_revision(document))
+        guard key != cornerKey else { return cornerCount > 0 }
+        cornerKey = nil
+        cornerCount = 0
+        let count = cruth_uv_corner_count(document)
+        let floats = count * Int(CRUTH_UV_CORNER_FLOATS)
+        guard count > 0,
+              let buffer = device.makeBuffer(length: floats * MemoryLayout<Float>.stride, options: .storageModeShared)
+        else { return false }
+        let pointer = buffer.contents().bindMemory(to: Float.self, capacity: floats)
+        guard cruth_uv_copy_corners(document, pointer, floats) == CRUTH_OK else { return false }
+        cornerBuffer = buffer
+        cornerCount = count
+        cornerKey = key
+        return true
+    }
+
+    /// Uploads the session's bake (tile 0) as linear RGBA8 textures, once per
+    /// bake: the normal map holds vectors, not colours, so no sRGB decode. Rows
+    /// arrive top-down with v = 1 at the top, Metal's texture origin, so the
+    /// shader samples at (u, 1 - v).
+    func syncBakedMaps() {
+        guard let bake = session.bake, let report = session.bakeReport else {
+            bakedMaps = nil
+            return
+        }
+        guard bakedMaps?.serial != session.bakeSerial else { return }
+        let size = Int(report.texture_size)
+        let commands = queue.makeCommandBuffer()
+        let blit = commands?.makeBlitCommandEncoder()
+        func upload(_ bit: Int) -> MTLTexture? {
+            guard report.maps & UInt32(bit) != 0 else { return nil }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: size,
+                                                                      height: size, mipmapped: true)
+            descriptor.usage = .shaderRead
+            guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+            var bytes = [UInt8](repeating: 0, count: size * size * 4)
+            let status = bytes.withUnsafeMutableBufferPointer {
+                cruth_bake_copy_rgba8(bake, UInt32(bit), 0, $0.baseAddress, $0.count)
+            }
+            guard status == CRUTH_OK else { return nil }
+            texture.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0, withBytes: bytes,
+                            bytesPerRow: size * 4)
+            blit?.generateMipmaps(for: texture)
+            return texture
+        }
+        let normal = upload(Int(CRUTH_BAKE_MAP_NORMAL))
+        let ao = upload(Int(CRUTH_BAKE_MAP_AO))
+        blit?.endEncoding()
+        commands?.commit()
+        bakedMaps = (session.bakeSerial, normal, ao)
     }
 }
 
