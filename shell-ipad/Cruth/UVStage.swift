@@ -75,11 +75,13 @@ extension SculptSession {
         // was before UV mode (the switch stays as a redo step).
         if uvStepsSinceEntry == 0, cruth_undo(document), cruth_document_level(document) == Int32(target) {
             refresh()
+            markDirty()  // an autosave taken in UV mode stored level 0 as the current level
             return
         }
         let status = cruth_document_set_level(document, Int32(target))
         if status != CRUTH_OK { report(status, "Restore level \(target)") }
         refresh()
+        markDirty()
     }
 
     /// Undo and redo in UV mode: a step that would leave level 0 (the switch into

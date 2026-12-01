@@ -40,7 +40,13 @@ struct ContentView: View {
                 .alert("Open \u{201C}\(pendingProject?.deletingPathExtension().lastPathComponent ?? "")\u{201D}?",
                        isPresented: Binding(get: { pendingProject != nil }, set: { if !$0 { pendingProject = nil } }),
                        presenting: pendingProject) { url in
-                    Button("Open", role: .destructive) { session.openProject(url: url) }
+                    Button("Open", role: .destructive) {
+                        if url.pathExtension.lowercased() == "cruth" {
+                            session.openProject(url: url)
+                        } else {
+                            session.open(url: url)
+                        }
+                    }
                         .accessibilityIdentifier("openProjectConfirmButton")
                     Button("Cancel", role: .cancel) {}
                 } message: { _ in
@@ -97,8 +103,8 @@ struct ContentView: View {
         }
         .fileImporter(isPresented: $importing,
                       allowedContentTypes: MeshFileFormat.allCases.map(\.contentType) + [.cruthProject]) { result in
-            guard case let .success(url) = result else { return }
-            if url.pathExtension.lowercased() == "cruth" { pendingProject = url } else { session.open(url: url) }
+            // Opening replaces the session, so every file asks first.
+            if case let .success(url) = result { pendingProject = url }
         }
         .fileExporter(isPresented: Binding(get: { exportFile != nil }, set: { if !$0 { exportFile = nil } }),
                       document: exportFile,
@@ -126,7 +132,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in session.scenePhaseChanged(to: phase) }
         // A .cruth opened from Files (or shared to Cruth) asks before it replaces the sculpt.
         .onOpenURL { url in
-            if url.pathExtension.lowercased() == "cruth" { pendingProject = url } else { session.open(url: url) }
+            pendingProject = url
         }
         .onAppear { TouchIndicator.shared.isEnabled = session.showTouches }
         .onChange(of: session.showTouches) { _, on in TouchIndicator.shared.isEnabled = on }
@@ -361,7 +367,8 @@ struct ContentView: View {
                     .buttonStyle(.plain)
             }
             Spacer()
-            Text(session.fingerSculpting ? "Finger sculpts · drag background to orbit" : "Pencil sculpts · fingers navigate")
+            let verb = session.mode == .sculpt ? "sculpts" : "draws"
+            Text(session.fingerSculpting ? "Finger \(verb) · drag background to orbit" : "Pencil \(verb) · fingers navigate")
                 .foregroundStyle(.secondary)
         }
         .font(.footnote)

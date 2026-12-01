@@ -15,13 +15,15 @@ struct UVPanel: View {
             content
             ScrollView { content }.scrollIndicators(.visible)
         }
-        .frame(maxHeight: 640)
         .disabled(session.isBusy)
         .toggleStyle(.switch)
         .font(.subheadline)
         .frame(width: 250, alignment: .leading)
         .padding(12)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        // Room for the top and status bars: the panel hugs its content and
+        // scrolls only when the space between them is too short for it.
+        .padding(.vertical, 56)
         .sheet(isPresented: $showLayout) { UVLayoutSheet(session: session) }
     }
 
@@ -178,7 +180,9 @@ struct UVPanel: View {
             .accessibilityLabel("Maps")
             Picker("Size", selection: $session.bakeSize) {
                 ForEach([1024, 2048, 4096], id: \.self) { size in
-                    Text(verbatim: String(size)).tag(size)  // "4096", not "4,096".accessibilityIdentifier("bakeSize.\(size)")
+                    Text(verbatim: String(size))  // "4096", not "4,096"
+                        .tag(size)
+                        .accessibilityIdentifier("bakeSize.\(size)")
                 }
             }
             .pickerStyle(.segmented)
@@ -225,7 +229,7 @@ struct UVPanel: View {
     private func bakeReport(_ report: CruthBakeReport) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             let missed = report.texels > 0 ? Double(report.misses) / Double(report.texels) : 0
-            Text("Baked \(String(report.texture_size)) px ·\(missed, format: .percent.precision(.fractionLength(1))) of rays missed")
+            Text("Baked \(String(report.texture_size)) px · \(missed, format: .percent.precision(.fractionLength(1))) of rays missed")
                 .font(.footnote)
                 .monospacedDigit()
                 .accessibilityIdentifier("bakeReport")

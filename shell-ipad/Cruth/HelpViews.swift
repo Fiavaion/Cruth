@@ -43,6 +43,11 @@ struct GesturesView: View {
                 Section("Retopo") {
                     Text("Build a new low-poly cage over the sculpt: Contour strokes across a form add an edge loop, " +
                          "Strip strokes along a form add a row of quads, and Quad Pen taps four corners per quad.")
+                    Text("Loop Around: draw round a feature over the cage to cut a closed loop there. Tweak: drag a " +
+                         "cage point over the sculpt; drop it on another point (a green ring shows) to weld them. " +
+                         "Delete: tap a quad to remove it.")
+                    Text("Mirror X builds the other half for you across the centre line. Pink rings mark poles and " +
+                         "orange squares mark faces that are not quads.")
                     Text("Slide Loop and Insert Loop edit the cage from an edge. Undo steps the cage. Apply replaces " +
                          "the sculpt with the cage (keeping its detail if Keep Sculpt Detail is on); Cancel discards it.")
                 }

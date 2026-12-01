@@ -773,8 +773,10 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
             let pressure = Self.pressure(of: sample)
             if heldSamples != nil {
                 heldSamples?.append((point, pressure))
-                if let first = heldSamples?.first, hypot(point.x - first.point.x, point.y - first.point.y) > Self.tapSlop {
-                    beginHeldStroke()
+                if let first = heldSamples?.first, hypot(point.x - first.point.x, point.y - first.point.y) > Self.tapSlop,
+                   !beginHeldStroke() {
+                    finishStroke(commit: false)
+                    return
                 }
             } else {
                 sculptSample(at: point, pressure: pressure)
@@ -784,12 +786,18 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         setNeedsDisplay()
     }
 
-    /// Starts the held finger stroke and replays what it held.
-    private func beginHeldStroke() {
-        guard let held = heldSamples else { return }
+    /// Starts the held finger stroke and replays what it held. Returns false,
+    /// starting nothing, if the mode changed under the finger while it held
+    /// (the other hand tapped the mode picker): a stroke begun then would
+    /// sculpt in a mode that does not expect one.
+    @discardableResult
+    private func beginHeldStroke() -> Bool {
+        guard let held = heldSamples else { return true }
         heldSamples = nil
+        guard session.mode == .sculpt else { return false }
         session.beginStroke()
         for sample in held { sculptSample(at: sample.point, pressure: sample.pressure) }
+        return true
     }
 
     private func sculptSample(at point: CGPoint, pressure: Float) {
