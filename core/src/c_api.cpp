@@ -2,6 +2,7 @@
 #include "cruth/cruth.h"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <new>
 #include <string>
@@ -90,6 +91,34 @@ std::vector<cruth::Vec3> to_points(const CruthVec3* pts, uint32_t count) {
     out.reserve(count);
     for (uint32_t i = 0; i < count; ++i) out.push_back(to_core(pts[i]));
     return out;
+}
+
+// Unique polygon edges of faces first_face onward, as 6 floats each; returns the edge count.
+size_t copy_edge_segments(const cruth::Mesh& m, std::size_t first_face, float* out, size_t float_capacity) {
+    std::vector<std::uint64_t> keys;
+    for (std::size_t f = first_face; f < m.face_count(); ++f) {
+        auto fv = m.face(f);
+        for (std::size_t i = 0; i < fv.size(); ++i) {
+            cruth::Index a = fv[i], b = fv[(i + 1) % fv.size()];
+            if (a > b) std::swap(a, b);
+            keys.push_back((std::uint64_t(a) << 32) | b);
+        }
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    const std::size_t room = out ? float_capacity / 6 : 0;
+    for (std::size_t e = 0; e < keys.size() && e < room; ++e) {
+        const cruth::Vec3 a = m.positions[keys[e] >> 32], b = m.positions[keys[e] & 0xFFFFFFFFu];
+        float* o = out + e * 6;
+        o[0] = a.x; o[1] = a.y; o[2] = a.z;
+        o[3] = b.x; o[4] = b.y; o[5] = b.z;
+    }
+    return keys.size();
+}
+
+size_t copy_points(const std::vector<cruth::Vec3>& points, CruthVec3* out, size_t capacity) {
+    for (std::size_t i = 0; out && i < points.size() && i < capacity; ++i) out[i] = to_c(points[i]);
+    return points.size();
 }
 
 bool valid_brush_type(CruthBrushType t) { return t >= CRUTH_BRUSH_STANDARD && t <= CRUTH_BRUSH_MASK; }
@@ -528,6 +557,97 @@ CruthStatus cruth_retopo_insert_loop_around(CruthRetopo* retopo, const CruthVec3
     });
 }
 
+bool cruth_retopo_nearest_vertex(const CruthRetopo* retopo, CruthVec3 point, float radius, uint32_t* vertex,
+                                 CruthVec3* position) {
+    if (!retopo || !vertex) return false;
+    return guarded_value(false, [&] {
+        const cruth::Index v = retopo->retopo.nearest_vertex(to_core(point), radius);
+        if (v == cruth::kInvalidIndex) return false;
+        *vertex = v;
+        if (position) *position = to_c(retopo->retopo.mesh().positions[v]);
+        return true;
+    });
+}
+
+CruthStatus cruth_retopo_tweak_begin(CruthRetopo* retopo, uint32_t vertex) {
+    if (!retopo) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] {
+        auto s = retopo->retopo.begin_tweak(vertex);
+        return s ? CRUTH_OK : from_error(s.error());
+    });
+}
+
+void cruth_retopo_tweak_update(CruthRetopo* retopo, CruthVec3 point) {
+    if (retopo) guarded([&] {
+            retopo->retopo.update_tweak(to_core(point));  // the first move records the undo step, which allocates
+            return CRUTH_OK;
+        });
+}
+
+bool cruth_retopo_tweak_candidate(const CruthRetopo* retopo, float merge_radius, CruthVec3* position) {
+    if (!retopo) return false;
+    return guarded_value(false, [&] {
+        const cruth::Index v = retopo->retopo.tweak_candidate(merge_radius);
+        if (v == cruth::kInvalidIndex) return false;
+        if (position) *position = to_c(retopo->retopo.mesh().positions[v]);
+        return true;
+    });
+}
+
+CruthStatus cruth_retopo_tweak_end(CruthRetopo* retopo, float merge_radius, bool* merged) {
+    if (merged) *merged = false;
+    if (!retopo) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] {
+        auto r = retopo->retopo.end_tweak(merge_radius);
+        if (!r) return from_error(r.error());
+        if (merged) *merged = r.value().merged;
+        return CRUTH_OK;
+    });
+}
+
+void cruth_retopo_tweak_cancel(CruthRetopo* retopo) {
+    if (retopo) guarded([&] {
+            retopo->retopo.cancel_tweak();
+            return CRUTH_OK;
+        });
+}
+
+CruthStatus cruth_retopo_delete_face_near(CruthRetopo* retopo, CruthVec3 point, float radius) {
+    if (!retopo) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] {
+        const cruth::Index f = retopo->retopo.nearest_face(to_core(point), radius);
+        if (f == cruth::kInvalidIndex) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "delete: no cage face there");
+        retopo->retopo.delete_face(f);
+        return CRUTH_OK;
+    });
+}
+
+void cruth_retopo_set_mirror_x(CruthRetopo* retopo, bool enabled, float tolerance) {
+    if (!retopo) return;
+    retopo->retopo.mirror_x = enabled;
+    retopo->retopo.mirror_tolerance = std::isfinite(tolerance) && tolerance > 0 ? tolerance : 0.0f;
+}
+
+bool cruth_retopo_mirror_x(const CruthRetopo* retopo) { return retopo && retopo->retopo.mirror_x; }
+
+size_t cruth_retopo_copy_mirror_edges(const CruthRetopo* retopo, float* out, size_t float_capacity) {
+    if (!retopo || !retopo->retopo.mirror_x) return 0;
+    return guarded_value<size_t>(0, [&] {
+        const cruth::MirrorResult m = retopo->retopo.mirrored();
+        return copy_edge_segments(m.mesh, m.source_faces, out, float_capacity);
+    });
+}
+
+size_t cruth_retopo_copy_poles(const CruthRetopo* retopo, CruthVec3* out, size_t capacity) {
+    if (!retopo) return 0;
+    return guarded_value<size_t>(0, [&] { return copy_points(retopo->retopo.problems().poles, out, capacity); });
+}
+
+size_t cruth_retopo_copy_non_quads(const CruthRetopo* retopo, CruthVec3* out, size_t capacity) {
+    if (!retopo) return 0;
+    return guarded_value<size_t>(0, [&] { return copy_points(retopo->retopo.problems().non_quads, out, capacity); });
+}
+
 bool cruth_retopo_undo(CruthRetopo* retopo) {
     return retopo && guarded_value(false, [&] { return retopo->retopo.undo(); });
 }
@@ -549,39 +669,19 @@ CruthRetopoStats cruth_retopo_stats(const CruthRetopo* retopo) {
     out.ngons = s.ngons;
     out.poles = s.poles;
     out.boundary_edges = s.boundary_edges;
+    out.mirror_crossing_faces = s.mirror_crossing_faces;
     return out;
 }
 
 size_t cruth_retopo_copy_edges(const CruthRetopo* retopo, float* out, size_t float_capacity) {
     if (!retopo) return 0;
-    return guarded_value<size_t>(0, [&] {
-        const cruth::Mesh& m = retopo->retopo.mesh();
-        std::vector<std::uint64_t> keys;
-        for (std::size_t f = 0; f < m.face_count(); ++f) {
-            auto fv = m.face(f);
-            for (std::size_t i = 0; i < fv.size(); ++i) {
-                cruth::Index a = fv[i], b = fv[(i + 1) % fv.size()];
-                if (a > b) std::swap(a, b);
-                keys.push_back((std::uint64_t(a) << 32) | b);
-            }
-        }
-        std::sort(keys.begin(), keys.end());
-        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-        const std::size_t room = out ? float_capacity / 6 : 0;
-        for (std::size_t e = 0; e < keys.size() && e < room; ++e) {
-            const cruth::Vec3 a = m.positions[keys[e] >> 32], b = m.positions[keys[e] & 0xFFFFFFFFu];
-            float* o = out + e * 6;
-            o[0] = a.x; o[1] = a.y; o[2] = a.z;
-            o[3] = b.x; o[4] = b.y; o[5] = b.z;
-        }
-        return keys.size();
-    });
+    return guarded_value<size_t>(0, [&] { return copy_edge_segments(retopo->retopo.mesh(), 0, out, float_capacity); });
 }
 
 CruthStatus cruth_retopo_apply(const CruthRetopo* retopo, CruthDocument* doc, int32_t detail_levels) {
     if (!retopo || !doc) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
     return guarded([&] {
-        auto s = doc->doc.adopt_retopology(retopo->retopo.mesh(), detail_levels);
+        auto s = doc->doc.adopt_retopology(retopo->retopo.output(), detail_levels);
         return s ? CRUTH_OK : from_error(s.error());
     });
 }

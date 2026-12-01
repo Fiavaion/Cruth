@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -25,7 +26,110 @@ float polyline_length(std::span<const Vec3> pts, bool closed) {
     return len;
 }
 
+// Newell's (unnormalised) normal of a polygon, twice its vector area.
+Vec3 newell_normal(const std::vector<Vec3>& positions, std::span<const Index> c) {
+    Vec3 n;
+    for (std::size_t i = 0; i < c.size(); ++i) n += cross(positions[c[i]], positions[c[(i + 1) % c.size()]]);
+    return n;
+}
+
+// Interior vertices whose valence is not 4 (border vertices never count).
+std::vector<char> pole_flags(const Mesh& mesh, std::size_t* boundary_edges) {
+    std::unordered_map<std::uint64_t, int> uses;
+    for (std::size_t f = 0; f < mesh.face_count(); ++f) {
+        auto fv = mesh.face(f);
+        for (std::size_t i = 0; i < fv.size(); ++i) ++uses[edge_key(fv[i], fv[(i + 1) % fv.size()])];
+    }
+    std::vector<char> boundary(mesh.vertex_count(), 0);
+    for (const auto& [key, count] : uses) {
+        if (count == 1) {
+            if (boundary_edges) ++*boundary_edges;
+            boundary[key >> 32] = boundary[key & 0xFFFFFFFFu] = 1;
+        }
+    }
+    const VertexAdjacency adj = VertexAdjacency::build(mesh);
+    std::vector<char> pole(mesh.vertex_count(), 0);
+    for (Index v = 0; v < mesh.vertex_count(); ++v) {
+        pole[v] = !boundary[v] && !adj.of(v).empty() && adj.of(v).size() != 4;
+    }
+    return pole;
+}
+
 }  // namespace
+
+RetopoStats retopo_stats(const Mesh& mesh) {
+    RetopoStats s;
+    s.vertices = mesh.vertex_count();
+    for (std::size_t f = 0; f < mesh.face_count(); ++f) {
+        const std::size_t n = mesh.face_size(f);
+        if (n == 3) ++s.triangles;
+        else if (n == 4) ++s.quads;
+        else ++s.ngons;
+    }
+    for (char p : pole_flags(mesh, &s.boundary_edges)) s.poles += p ? 1 : 0;
+    return s;
+}
+
+RetopoProblems retopo_problems(const Mesh& mesh) {
+    RetopoProblems out;
+    const auto pole = pole_flags(mesh, nullptr);
+    for (Index v = 0; v < mesh.vertex_count(); ++v) {
+        if (pole[v]) out.poles.push_back(mesh.positions[v]);
+    }
+    for (std::size_t f = 0; f < mesh.face_count(); ++f) {
+        if (mesh.face_size(f) != 4) out.non_quads.push_back(mesh.face_centroid(f));
+    }
+    return out;
+}
+
+MirrorResult mirrored_x(const Mesh& mesh, float tolerance) {
+    tolerance = std::isfinite(tolerance) ? std::max(tolerance, 0.0f) : 0.0f;
+    MirrorResult out;
+    Mesh& m = out.mesh;
+    m.positions = mesh.positions;
+    // Which side of the plane each vertex is on; those within the tolerance
+    // move onto it, so both halves share them.
+    std::vector<int> side(mesh.vertex_count(), 0);
+    for (Index v = 0; v < mesh.vertex_count(); ++v) {
+        Vec3& p = m.positions[v];
+        if (std::abs(p.x) <= tolerance) p.x = 0;
+        else side[v] = p.x > 0 ? 1 : -1;
+    }
+    std::vector<char> mirrorable(mesh.face_count(), 0);
+    for (std::size_t f = 0; f < mesh.face_count(); ++f) {
+        bool positive = false, negative = false;
+        for (Index v : mesh.face(f)) {
+            positive |= side[v] > 0;
+            negative |= side[v] < 0;
+        }
+        // On one side only. Across the plane, or in it, a copy would overlap.
+        mirrorable[f] = positive != negative;
+        if (!mirrorable[f]) ++out.crossing_faces;
+        m.add_face(mesh.face(f));
+    }
+    out.source_faces = mesh.face_count();
+    std::vector<Index> twin(mesh.vertex_count(), kInvalidIndex), c;
+    for (std::size_t f = 0; f < mesh.face_count(); ++f) {
+        if (!mirrorable[f]) continue;
+        auto fv = mesh.face(f);
+        c.clear();
+        // Reversed: the reflection turns the winding inside out, so undo that.
+        for (std::size_t i = fv.size(); i-- > 0;) {
+            const Index v = fv[i];
+            if (side[v] == 0) {
+                c.push_back(v);
+                continue;
+            }
+            if (twin[v] == kInvalidIndex) {
+                const Vec3 p = m.positions[v];
+                twin[v] = m.add_vertex({-p.x, p.y, p.z});
+            }
+            c.push_back(twin[v]);
+        }
+        m.add_face(c);
+    }
+    return out;
+}
 
 std::vector<Vec3> resample_polyline(std::span<const Vec3> pts, int count, bool closed) {
     std::vector<Vec3> out;
@@ -783,6 +887,7 @@ void RetopoMesh::commit(Snapshot before) {
     redo_.clear();
     quad_pen_lift();
     end_slide();
+    tweak_.reset();
 }
 
 // Moves the live cage onto `to` and the newest step of `from` into its place.
@@ -792,6 +897,7 @@ bool RetopoMesh::step_history(std::vector<Snapshot>& from, std::vector<Snapshot>
     to.emplace_back();
     quad_pen_lift();
     end_slide();
+    tweak_.reset();
     std::swap(to.back().mesh, mesh_);
     std::swap(to.back().last_contour, last_contour_);
     mesh_ = std::move(from.back().mesh);
@@ -939,29 +1045,133 @@ Status RetopoMesh::slide_loop(Index a, Index b, float t) {
 }
 
 RetopoStats RetopoMesh::stats() const {
-    RetopoStats s;
-    s.vertices = mesh_.vertex_count();
-    std::unordered_map<std::uint64_t, int> uses;
-    for (std::size_t f = 0; f < mesh_.face_count(); ++f) {
-        const std::size_t n = mesh_.face_size(f);
-        if (n == 3) ++s.triangles;
-        else if (n == 4) ++s.quads;
-        else ++s.ngons;
-        auto fv = mesh_.face(f);
-        for (std::size_t i = 0; i < n; ++i) ++uses[edge_key(fv[i], fv[(i + 1) % n])];
+    if (!mirror_x) return retopo_stats(mesh_);
+    const MirrorResult m = mirrored();
+    RetopoStats s = retopo_stats(m.mesh);
+    s.mirror_crossing_faces = m.crossing_faces;
+    return s;
+}
+
+MirrorResult RetopoMesh::mirrored() const {
+    return mirrored_x(mesh_, mirror_tolerance > 0 ? mirror_tolerance : weld_radius);
+}
+
+Mesh RetopoMesh::output() const { return mirror_x ? mirrored().mesh : mesh_; }
+
+Index RetopoMesh::nearest_face(Vec3 p, float radius) const {
+    if (mesh_.face_count() == 0 || !(radius >= 0)) return kInvalidIndex;
+    const TriangleBVH cage(mesh_);
+    const auto hit = cage.closest_point(p);
+    if (!hit || !(hit->distance <= radius)) return kInvalidIndex;
+    return cage.face_of(hit->triangle);
+}
+
+Status RetopoMesh::begin_tweak(Index v) {
+    if (v >= mesh_.vertex_count()) return Error{ErrorCode::InvalidArgument, "tweak: no such cage vertex"};
+    quad_pen_lift();
+    end_slide();
+    tweak_ = Tweak{v, mesh_.positions[v], false, {}};
+    return Status::ok();
+}
+
+void RetopoMesh::update_tweak(Vec3 p) {
+    if (!tweak_ || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return;
+    const Vec3 q = snap(p);
+    if (!tweak_->recorded) {
+        if (q == mesh_.positions[tweak_->vertex]) return;  // nothing moved yet: record nothing
+        // The undo step clears the redo history; keep it for cancel_tweak.
+        Tweak t{tweak_->vertex, tweak_->origin, true, {}};
+        t.redo.swap(redo_);
+        try {
+            checkpoint();  // ends the tweak, so carry it over
+        } catch (...) {
+            redo_.swap(t.redo);
+            throw;
+        }
+        tweak_ = std::move(t);
     }
-    std::vector<char> boundary(mesh_.vertex_count(), 0);
-    for (const auto& [key, count] : uses) {
-        if (count == 1) {
-            ++s.boundary_edges;
-            boundary[key >> 32] = boundary[key & 0xFFFFFFFFu] = 1;
+    mesh_.positions[tweak_->vertex] = q;
+}
+
+Index RetopoMesh::tweak_candidate(float merge_radius) const {
+    if (!tweak_ || !(merge_radius > 0)) return kInvalidIndex;
+    const Index v = tweak_->vertex;
+    Index best = kInvalidIndex;
+    float best_d = merge_radius * merge_radius;
+    for (Index u = 0; u < mesh_.vertex_count(); ++u) {
+        const float d = length_squared(mesh_.positions[u] - mesh_.positions[v]);
+        if (u != v && d <= best_d) {
+            best_d = d;
+            best = u;
         }
     }
-    const VertexAdjacency adj = VertexAdjacency::build(mesh_);
-    for (Index v = 0; v < mesh_.vertex_count(); ++v) {
-        if (!boundary[v] && !adj.of(v).empty() && adj.of(v).size() != 4) ++s.poles;
+    return best;
+}
+
+Result<RetopoMesh::TweakEnd> RetopoMesh::end_tweak(float merge_radius) {
+    if (!tweak_) return TweakEnd{};
+    TweakEnd out;
+    out.moved = tweak_->recorded;
+    const Index v = tweak_->vertex;
+    const Vec3 origin = tweak_->origin;
+    const Index onto = out.moved ? tweak_candidate(merge_radius) : kInvalidIndex;
+    tweak_.reset();
+    if (onto == kInvalidIndex) return out;
+    auto s = weld(v, onto, origin);  // part of the drag's undo step
+    if (!s) return s.error();
+    out.merged = true;
+    return out;
+}
+
+void RetopoMesh::cancel_tweak() {
+    if (!tweak_) return;
+    Tweak t = std::move(*tweak_);
+    tweak_.reset();
+    if (!t.recorded || undo_.empty()) return;
+    mesh_ = std::move(undo_.back().mesh);
+    last_contour_ = std::move(undo_.back().last_contour);
+    undo_.pop_back();
+    redo_ = std::move(t.redo);
+}
+
+Status RetopoMesh::weld(Index from, Index onto, Vec3 from_origin) {
+    Mesh out;
+    out.positions = mesh_.positions;
+    std::vector<Vec3> before = mesh_.positions;  // the cage as it was before the drag
+    before[from] = from_origin;
+    std::set<std::vector<Index>> seen;  // each face's sorted corners, to drop duplicates
+    std::vector<Index> c, sorted;
+    for (std::size_t f = 0; f < mesh_.face_count(); ++f) {
+        auto fv = mesh_.face(f);
+        c.assign(fv.begin(), fv.end());
+        const bool touched = std::find(c.begin(), c.end(), from) != c.end();
+        std::replace(c.begin(), c.end(), from, onto);
+        c.erase(std::unique(c.begin(), c.end()), c.end());
+        while (c.size() > 1 && c.front() == c.back()) c.pop_back();
+        if (c.size() < 3) continue;  // collapsed onto an edge or a point
+        sorted = c;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+            return Error{ErrorCode::InvalidArgument, "tweak: welding there would pinch a face; the vertex stays where it was dropped"};
+        }
+        if (!seen.insert(sorted).second) continue;
+        // A face that the drag and weld turn over (or flatten to nothing)
+        // folds across its neighbours.
+        if (touched && !(dot(newell_normal(mesh_.positions, c), newell_normal(before, fv)) > 0)) {
+            return Error{ErrorCode::InvalidArgument, "tweak: welding there would fold a face over; the vertex stays where it was dropped"};
+        }
+        out.add_face(c);
     }
-    return s;
+    // Only a weld that breaks the cage is refused: an already broken one may still be mended.
+    if (HalfEdgeMesh::build(mesh_).is_ok() && !HalfEdgeMesh::build(out).is_ok()) {
+        return Error{ErrorCode::InvalidArgument, "tweak: welding there would make the cage non-manifold; the vertex stays where it was dropped"};
+    }
+    for (Index& v : last_contour_) {
+        if (v == from) v = onto;
+    }
+    mesh_ = std::move(out);
+    compact();  // drops the welded-away vertex
+    return Status::ok();
 }
 
 }  // namespace cruth
