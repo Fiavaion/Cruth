@@ -51,6 +51,7 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 - [x] Retopology core: quad-pen taps chained into strips, slide loop, closed loop around a feature (`insert_loop_around`), insert loop in the C API, 32-step cage undo history, quad-pen rejection of folded, crossed and repeated quads (T-02, T-03)
 - [x] iPad Retopo tools: Quad Pen, Slide Loop, Insert Loop and Loop Around, finger-driven, with cage undo in Retopo mode (T-02, T-03)
 - [x] Viewport display modes in a Display menu, in every mode and remembered between launches: Lit (the clay look), Flat (per-triangle normals from screen-space derivatives), X-Ray (fresnel-weighted, blended, no depth writes) and Normals (view-space normal as colour). A Wireframe overlay draws over any of them and shows polygon edges (quads after quad remesh, no fan diagonals) from `cruth_document_edge_count` / `cruth_document_copy_edges`, cached per topology revision; the surface takes a depth bias under it so the lines do not z-fight
+- [x] UV and bake stage in the core and C API (U-01 to U-04, K-01, K-02; shell UI next): the Document keeps a seam set and UVs for the base level (level 0, the game mesh) inside its undo snapshots. Topology commands clear them and their undo restores them; subdivide and level changes keep them. Seams are painted along a polyline (snap to the nearest base vertex, A* shortest edge path, bounded at 3× the straight distance and a visit budget) or tapped one edge at a time, and seam edits mark the UVs stale. `Document::unwrap` stores the UVs, and `Document::bake` bakes the finest level onto level 0 (single-level documents are flagged as self-bakes); `export_game_asset` now shares its bake and file writer. The C API (`cruth_seam_*`, `cruth_document_unwrap`, `cruth_uv_copy_corners` with MikkTSpace tangents, `cruth_uv_copy_edges` for a 2D layout, `CruthBake` with RGBA8 preview read-back and OBJ + PNG/EXR export) and the `seam`, `seam-tap`, `seams-clear`, `unwrap` and `bake` session commands drive it; the CLI chain runs seam → unwrap → bake → decode. Charts can no longer reach round the end of an open seam to take the face across it
 
 ### Measured (CPU reference, 4-core Linux VM, Release)
 
@@ -69,6 +70,9 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 | Bake normal + height + AO (16 spp) + VDM, 512² | 12k → 98k-quad source | 0.8 s |
 | BVH refit + ray after a brush sample, level-8 quad sphere (393k vertices), radius 0.12 | full refit → partial refit | 3.2 ms → 0.05 ms |
 | Unique polygon edges for the wireframe, level-8 quad sphere (786k edges), Apple M5 Pro | first extraction, then cached | 5.8 ms |
+| Document unwrap with painted seams, Apple M5 Pro | 4.8k-quad base (quad remesh of a sphere), 156 seam edges | 9 ms |
+| Document unwrap with painted seams, Apple M5 Pro | 17.4k-quad base, 322 seam edges | 83–114 ms |
+| Document bake normal + height + AO (32 spp), 2048², Apple M5 Pro | 5.3k-quad base → 1.36M-quad finest level | 6.6 s |
 | Acceptance chain, smoke | 197k-triangle head → 4.7k quads, 2 × 1K tiles | 7 s |
 | Acceptance chain, full | 3.1M-triangle head → 19.5k quads, 2 × 4K tiles | 77 s (quad remesh 48 s, bake 16 s) |
 
@@ -93,12 +97,14 @@ PRD target: 512³ in ≤ 1 s on M4 and ≤ 3 s on A14, through the Metal compute
 - xcodebuild under Xcode 27.1 with iOS 26.5 simulators logs harmless `invalidDigitCount` and debugger version warnings.
 - Face rings on quad-remesh output are helical: a ring started anywhere tends to wind over the whole mesh, so Insert Loop on raw remesh output roughly triples the face count. Guide strokes align the field but do not close the loops around a feature; Loop Around now closes a loop by hand, but the remesher does not. The acceptance chain therefore uses a snapped relax for its hand-retopology step, and the PRD's "retopo the eye loops by hand" waits on loop-closing in the remesher, or on a bounded loop cut between poles (Loop Around covers the closed-loop case by hand).
 - The acceptance reference sculpt is about 3M triangles, not the PRD's 5M: one more multires level would be 12M.
+- Seams and UVs live in the Document only: files and autosave (PLY) do not keep them yet.
+- An open seam inside a region splits it into two charts; the far side can come out as a thin strip chart along the seam, since charts do not yet cut along a seam inside themselves.
 - The deflate encoder uses fixed Huffman codes only, so files are larger than zlib's level 6 output. They are valid and readable everywhere.
 
 ### Next, in dependency order
 
 1. Hands-on iPad testing of the finger-driven tools (in progress: an iPad is connected).
-2. Seam painting in the shell (U-02); curvature and cavity bakes.
+2. The UV and bake stage in the shell on top of the new C API (U-02, U-03); curvature and cavity bakes.
 3. Tangent-space multires detail and sparse on-disk levels, dyntopo (S-03), Metal compute paths for remesh and bake (K-03).
 4. Retopology leftovers: merge, symmetry, n-gon/pole warnings in the overlay (T-03, T-05), Pencil Pro barrel roll for loop count (I-02).
 
