@@ -654,7 +654,7 @@ Result<UVSet> auto_unwrap(const Mesh& mesh, const UnwrapOptions& options, Unwrap
     if (!options.face_groups.empty() && options.face_groups.size() != mesh.face_count()) {
         return Error{ErrorCode::InvalidArgument, "unwrap: face_groups must have one entry per face"};
     }
-    const int tiles = std::clamp(options.tiles, 1, 100);
+    const int tiles = std::clamp(options.tiles, 1, kMaxUvTiles);
     const int resolution = std::max(16, options.resolution);
 
     std::vector<Chart> charts = grow_charts(mesh, options);

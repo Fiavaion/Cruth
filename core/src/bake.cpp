@@ -66,9 +66,11 @@ Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh&
     const float reach = options.max_distance > 0 ? options.max_distance : 0.03f * diagonal;
     const float ao_reach = options.ao_distance > 0 ? options.ao_distance : 0.15f * diagonal;
 
-    // Low triangles with tile-local UVs.
+    // Low triangles with tile-local UVs. The tile index is clamped so no UV,
+    // however far out (or NaN), can drive the per-tile allocation.
     std::vector<LowTriangle> tris;
-    int tiles = std::max(1, uv.tiles);
+    const int max_tile = std::clamp(uv.tiles, 1, kMaxUvTiles) - 1;
+    int tiles = max_tile + 1;
     for (std::size_t f = 0; f < low.face_count(); ++f) {
         auto fv = low.face(f);
         for (std::size_t i = 1; i + 1 < fv.size(); ++i) {
@@ -80,8 +82,8 @@ Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh&
                 t.uv[k] = uv.corner(low, f, c[k]);
                 min_u = std::min(min_u, t.uv[k].x);
             }
-            t.tile = std::max(0, int(std::floor(min_u + 1e-6f)));
-            tiles = std::max(tiles, t.tile + 1);
+            const float tile = std::floor(min_u + 1e-6f);
+            t.tile = tile >= float(max_tile) ? max_tile : (tile > 0 ? int(tile) : 0);
             for (auto& p : t.uv) p.x -= float(t.tile);
             tris.push_back(t);
         }
@@ -105,11 +107,13 @@ Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh&
             Vec2 p[3];
             for (int k = 0; k < 3; ++k) p[k] = {t.uv[k].x * res - 0.5f, (1.0f - t.uv[k].y) * res - 0.5f};
             const float area = cross(p[1] - p[0], p[2] - p[0]);
-            if (std::abs(area) < 1e-12f) continue;
-            const int x0 = std::max(0, int(std::floor(std::min({p[0].x, p[1].x, p[2].x}))));
-            const int x1 = std::min(res - 1, int(std::ceil(std::max({p[0].x, p[1].x, p[2].x}))));
-            const int y0 = std::max(0, int(std::floor(std::min({p[0].y, p[1].y, p[2].y}))));
-            const int y1 = std::min(res - 1, int(std::ceil(std::max({p[0].y, p[1].y, p[2].y}))));
+            if (!(std::abs(area) >= 1e-12f)) continue;  // degenerate or NaN
+            // Clamped in float first: converting a value beyond int's range is undefined.
+            auto texel = [res](float v) { return v > 0 ? (v < float(res - 1) ? int(v) : res - 1) : 0; };
+            const int x0 = texel(std::floor(std::min({p[0].x, p[1].x, p[2].x})));
+            const int x1 = texel(std::ceil(std::max({p[0].x, p[1].x, p[2].x})));
+            const int y0 = texel(std::floor(std::min({p[0].y, p[1].y, p[2].y})));
+            const int y1 = texel(std::ceil(std::max({p[0].y, p[1].y, p[2].y})));
             for (int y = y0; y <= y1; ++y) {
                 for (int x = x0; x <= x1; ++x) {
                     const Vec2 q{float(x), float(y)};

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <vector>
@@ -114,21 +115,49 @@ void fix_checksums(std::string& bytes) {
         std::uint64_t length = 0;
         std::memcpy(&length, bytes.data() + at + 8, 8);
         if (at + 16 + length + 4 > bytes.size()) return;
-        const std::uint32_t crc = crc32_bytes(bytes.data() + at + 16, std::size_t(length));
+        // The checksum covers tag, flags, length and payload.
+        const std::uint32_t crc = crc32_bytes(bytes.data() + at, 16 + std::size_t(length));
         std::memcpy(bytes.data() + at + 16 + length, &crc, 4);
     }
 }
 
-std::string insert_chunk(const std::string& bytes, const char tag[4], std::uint32_t flags, const std::string& payload) {
+std::string make_chunk(const char tag[4], std::uint32_t flags, const std::string& payload) {
     std::string c(tag, 4);
     c.append(reinterpret_cast<const char*>(&flags), 4);
     const std::uint64_t length = payload.size();
     c.append(reinterpret_cast<const char*>(&length), 8);
     c += payload;
-    const std::uint32_t crc = crc32_bytes(payload.data(), payload.size());
+    const std::uint32_t crc = crc32_bytes(c.data(), c.size());
     c.append(reinterpret_cast<const char*>(&crc), 4);
+    return c;
+}
+
+std::string insert_chunk(const std::string& bytes, const char tag[4], std::uint32_t flags, const std::string& payload) {
     const std::size_t end = chunk_offsets(bytes).back();  // before END
-    return bytes.substr(0, end) + c + bytes.substr(end);
+    return bytes.substr(0, end) + make_chunk(tag, flags, payload) + bytes.substr(end);
+}
+
+std::string u32s(std::initializer_list<std::uint32_t> values) {
+    std::string out;
+    for (std::uint32_t v : values) out.append(reinterpret_cast<const char*>(&v), 4);
+    return out;
+}
+
+std::string floats(std::initializer_list<float> values) {
+    std::string out;
+    for (float v : values) out.append(reinterpret_cast<const char*>(&v), 4);
+    return out;
+}
+
+// A minimal file from hand-made META, BASE and LEVL 0 payloads.
+std::string hand_made(const std::string& base, const std::string& level0) {
+    std::string out("CRUTHPRJ", 8);
+    out += std::string("\0\0\1\0\0\0\0\0", 8);
+    out += make_chunk("META", 0, u32s({1, 0, 0, 0}));
+    out += make_chunk("BASE", 0, base);
+    out += make_chunk("LEVL", 0, u32s({0}) + level0);
+    out += make_chunk("END ", 0, "");
+    return out;
 }
 
 // A decoded project must also make a document (or say why not): never crash.
@@ -290,18 +319,29 @@ TEST(project_damaged_bytes_are_detected) {
     auto damaged = decode_project(flipped);
     CHECK(!damaged.is_ok() && damaged.error().message.find("checksum") != std::string::npos);
 
-    // Single-byte corruptions anywhere: an error or a usable document, never a crash.
-    std::uint32_t seed = 12345;
-    auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
-    std::size_t errors = 0;
-    for (int i = 0; i < 400; ++i) {
+    // A damaged tag no longer passes as an unknown chunk to skip: the checksum covers it.
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
         std::string c = bytes;
-        c[next() % c.size()] ^= char(1 + next() % 255);
-        auto p = decode_project(c);
-        if (!p) ++errors;
-        open_fully(p);
+        c[chunks[i]] ^= 0x01;
+        CHECK(!decode_project(c).is_ok());
     }
-    CHECK(errors > 350);
+
+    // Every single-byte corruption is refused, except in the header's minor
+    // version and reserved word (bytes 10..15), which a reader does not depend on.
+    std::size_t loaded = 0;
+    for (std::size_t at = 0; at < bytes.size(); ++at) {
+        if (at >= 10 && at < 16) continue;
+        for (int bits : {0x01, 0x80, 0xFF}) {
+            std::string c = bytes;
+            c[at] ^= char(bits);
+            auto p = decode_project(c);
+            if (p) {
+                ++loaded;
+                std::fprintf(stderr, "    byte %zu ^ 0x%02x loaded\n", at, bits);
+            }
+        }
+    }
+    CHECK_EQ(loaded, 0u);
 }
 
 TEST(project_hostile_bytes_with_valid_checksums_never_crash) {
@@ -334,6 +374,63 @@ TEST(project_hostile_bytes_with_valid_checksums_never_crash) {
     std::memcpy(bad.data() + chunks[1] + 16 + 12 + 6 * 4, &far, 4);  // BASE: first face index
     fix_checksums(bad);
     CHECK(!decode_project(bad).is_ok());
+}
+
+TEST(project_refuses_uvs_outside_their_tiles) {
+    // Bake allocates a texture per tile, and tiles follow u: a UV shifted by a
+    // million (or a huge tile count) must be refused at load, quickly.
+    auto loaded = decode_project(small_project());
+    REQUIRE(loaded.is_ok());
+    const ProjectSnapshot good = loaded.value();
+    auto with_uv = [&](auto&& change) {
+        ProjectSnapshot s = good;
+        Document::UvState uv = *s.document.uv;
+        change(*uv.uv);
+        s.document.uv = std::make_shared<const Document::UvState>(std::move(uv));
+        return decode_project(encode_project(s));
+    };
+    CHECK(with_uv([](UVSet&) {}).is_ok());
+    for (float shift : {1e6f, 1e30f, -1.0f}) {
+        auto r = with_uv([&](UVSet& uv) { uv.uvs[0].x += shift; });
+        CHECK(!r.is_ok() && r.error().message.find("outside its tiles") != std::string::npos);
+    }
+    auto high_v = with_uv([](UVSet& uv) { uv.uvs[0].y = 1.5f; });
+    CHECK(!high_v.is_ok());
+    for (int tiles : {0, kMaxUvTiles + 1, 1000}) {
+        auto r = with_uv([&](UVSet& uv) { uv.tiles = tiles; });
+        CHECK(!r.is_ok() && r.error().message.find("tile count") != std::string::npos);
+    }
+}
+
+TEST(project_refuses_mask_values_outside_0_to_1) {
+    auto loaded = decode_project(small_project());
+    REQUIRE(loaded.is_ok());
+    REQUIRE(!loaded.value().document.mask.empty());
+    for (float bad : {1.5f, -0.25f, std::numeric_limits<float>::quiet_NaN()}) {
+        ProjectSnapshot s = loaded.value();
+        s.document.mask[0] = bad;
+        auto r = decode_project(encode_project(s));
+        CHECK(!r.is_ok() && r.error().message.find("mask") != std::string::npos);
+    }
+}
+
+TEST(project_refuses_a_base_with_no_faces) {
+    // Three vertices and no faces would open as a blank sculpt.
+    const std::string level0 = u32s({3}) + floats({0, 0, 0, 1, 0, 0, 0, 1, 0});
+    auto empty = decode_project(hand_made(u32s({3, 0, 0}), level0));
+    CHECK(!empty.is_ok() && empty.error().message.find("no faces") != std::string::npos);
+    auto nothing = decode_project(hand_made(u32s({0, 0, 0}), u32s({0})));
+    CHECK(!nothing.is_ok());
+    // The same file with one triangle opens: the hand-made layout is right.
+    CHECK(ok(decode_project(hand_made(u32s({3, 1, 3, 3, 0, 1, 2}), level0))));
+}
+
+TEST(project_base_vertex_count_is_not_trusted_before_it_is_checked) {
+    // A huge BASE vertex count with a real triangle must give an error, not
+    // reserve tens of gigabytes (bad_alloc on an iPad) before the count is checked.
+    const std::string level0 = u32s({3}) + floats({0, 0, 0, 1, 0, 0, 0, 1, 0});
+    auto r = decode_project(hand_made(u32s({0xFFFFFFF0u, 1, 3, 3, 0, 1, 2}), level0));
+    CHECK(!r.is_ok() && r.error().message.find("vertex counts differ") != std::string::npos);
 }
 
 TEST(project_files_save_atomically_and_load_through_the_c_api) {

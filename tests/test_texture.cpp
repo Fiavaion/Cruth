@@ -246,6 +246,23 @@ TEST(bake_rejects_bad_input) {
     CHECK(!bake(low, uv.value(), low, std::span<const BakeMap>{}).is_ok());
 }
 
+TEST(bake_clamps_tiles_whatever_the_uvs) {
+    // UVs far outside their tiles (from any source) must not make Bake write a
+    // tile per unit of u, nor convert an out-of-range float to int.
+    Mesh low = make_cube();
+    auto unwrapped = auto_unwrap(low);
+    REQUIRE(unwrapped.is_ok());
+    const BakeMap maps[] = {BakeMap::Height};
+    for (float shift : {1e6f, 3e9f, -1e30f, std::numeric_limits<float>::quiet_NaN()}) {
+        UVSet uv = unwrapped.value();
+        for (Vec2& t : uv.uvs) t.x += shift;
+        uv.uvs[1].y = shift;
+        auto r = bake(low, uv, low, maps, {.resolution = 16, .padding = 1});
+        REQUIRE(r.is_ok());
+        for (const BakedMap& m : r.value()) CHECK(m.tile >= 0 && m.tile < uv.tiles);
+    }
+}
+
 TEST(game_asset_export_writes_obj_and_maps) {
     Document doc(make_quad_sphere(3, 1.0f));
     REQUIRE(doc.subdivide(2).is_ok());

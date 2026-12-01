@@ -17,7 +17,7 @@ All integers and floats are little-endian; floats are IEEE-754 binary32 written 
 | 10 | u16 | minor version, 1 |
 | 12 | u32 | reserved, 0 |
 
-A reader refuses a file whose major version is newer than its own, with a message saying that a newer Cruth saved it. A newer minor version still opens: it may only add chunks or append fields to the end of a chunk's payload.
+A reader refuses a file whose major version is newer than its own, with a message saying that a newer Cruth saved it. A newer minor version still opens: it may only add chunks or append fields to the end of a chunk's payload. The header has no checksum: a reader checks the magic and the major version and does not depend on the minor version or the reserved word; everything after the header is covered by the chunk checksums.
 
 ### Chunks
 
@@ -29,7 +29,7 @@ After the header come chunks until an `END ` chunk. Each chunk is:
 | u32 | flags: bit 0 = required (a reader that does not know the tag must refuse the file); all chunks v0 writes use 0 |
 | u64 | payload length in bytes |
 | bytes | payload |
-| u32 | CRC-32 (IEEE, as zlib and PNG) of the payload |
+| u32 | CRC-32 (IEEE, as zlib and PNG) of the tag, flags, length and payload, so a damaged tag cannot pass as an unknown chunk to skip |
 
 Readers skip chunks with unknown tags unless the required bit is set, ignore bytes after the fields they know at the end of a payload, and reject a file whose chunks are cut short, whose checksum does not match, that repeats a single chunk, or that has no `END `. Chunks may come in any order; v0 writes them in the order below.
 
@@ -61,7 +61,9 @@ A truncated, damaged or hostile file gives an error and never crashes, hangs or 
 
 - every count is checked against the bytes left in its chunk before anything is allocated for it; files over 2 GB are refused;
 - every face index, UV index, chart id, seam vertex, contour vertex and quad-pen vertex is range-checked; face sizes must be at least 3 and add up to the corner count; every seam must be an edge of the base level;
-- every position, mask value, UV, guide point and cage setting must be finite (the core assumes finite geometry; the unwrap statistics are display-only and taken as they are);
+- every position, guide point and cage setting must be finite (the core assumes finite geometry; the unwrap statistics are display-only and taken as they are); mask values must lie in [0, 1];
+- the UDIM tile count is 1..4, every UV lies inside its tiles (u in [0, tiles], v in [0, 1], within 0.001), because Bake makes a texture per tile;
+- the base level must have at least one face;
 - the level vertex counts the subdivision will produce (V + F + E, then 2E + C edges and C faces per level) are checked against the stored levels before anything is subdivided, and the base must be manifold to have more than one level.
 
 ### Writing safely

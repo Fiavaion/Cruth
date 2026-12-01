@@ -97,9 +97,12 @@ private:
     std::string& out_;
 };
 
-// Appends a chunk whose payload `fill` writes, then its length and checksum.
+// Appends a chunk whose payload `fill` writes, then its length and checksum. The
+// checksum covers tag, flags and length too, so a damaged tag cannot turn a
+// known chunk into an unknown one that is silently skipped.
 template <typename Fill>
 void chunk(std::string& out, const Tag& tag, Fill&& fill) {
+    const std::size_t chunk_at = out.size();
     out.append(tag.data(), 4);
     Writer w(out);
     w.u32(0);  // flags
@@ -109,7 +112,7 @@ void chunk(std::string& out, const Tag& tag, Fill&& fill) {
     fill(w);
     const std::uint64_t length = out.size() - start;
     std::memcpy(out.data() + length_at, &length, 8);
-    w.u32(crc32(std::string_view(out).substr(start)));
+    w.u32(crc32(std::string_view(out).substr(chunk_at)));
 }
 
 void write_topology(Writer& w, const Mesh& m) {
@@ -175,7 +178,7 @@ Result<Mesh> read_topology(Reader& r, std::size_t vertices, const char* what) {
         if (i >= vertices) return parse_error(std::string(what) + " face index out of range");
     }
     Mesh m;
-    m.reserve(vertices, faces, corners);
+    m.reserve(0, faces, corners);  // faces and corners are read already; `vertices` is unchecked, positions come later
     std::size_t at = 0;
     for (std::uint32_t s : sizes) {
         m.add_face(std::span<const Index>(indices.data() + at, s));
@@ -233,7 +236,8 @@ Status parse_level(Reader& r, Parsed& p) {
 Status parse_mask(Reader& r, Parsed& p) {
     if (!r.array(p.mask_values)) return parse_error("MASK is cut short");
     for (float m : p.mask_values) {
-        if (!std::isfinite(m)) return parse_error("mask value is not finite");
+        // The mask brush clamps to [0, 1] and invert maps it onto itself, so anything else is damage.
+        if (!(m >= 0.0f && m <= 1.0f)) return parse_error("mask value outside 0..1");
     }
     return Status::ok();
 }
@@ -339,6 +343,7 @@ Result<ProjectSnapshot> assemble(Parsed& p) {
     for (std::uint32_t k = 0; k < p.level_count; ++k) {
         if (!p.levels[k]) return parse_error("level " + std::to_string(k) + " is missing");
     }
+    if (p.base_mesh.face_count() == 0) return parse_error("the base level has no faces");
     if (p.base_vertices != p.levels[0]->size()) return parse_error("BASE and level 0 vertex counts differ");
     p.base_mesh.positions = std::move(*p.levels[0]);
     auto counts = check_level_counts(p);
@@ -376,8 +381,13 @@ Result<ProjectSnapshot> assemble(Parsed& p) {
             if (uv.corner_uv.size() != base.corner_count() || uv.face_chart.size() != base.face_count()) {
                 return parse_error("the UVs do not match the base level");
             }
+            if (uv.tiles < 1 || uv.tiles > kMaxUvTiles) return parse_error("UV tile count out of range");
+            // Unwrap packs inside the tiles; a UV far outside would make Bake allocate a tile per unit of u.
+            constexpr float kSlack = 1e-3f;
             for (Vec2 t : uv.uvs) {
-                if (!std::isfinite(t.x) || !std::isfinite(t.y)) return parse_error("a UV is not finite");
+                if (!(t.x >= -kSlack && t.x <= float(uv.tiles) + kSlack && t.y >= -kSlack && t.y <= 1.0f + kSlack)) {
+                    return parse_error("a UV lies outside its tiles");
+                }
             }
             for (Index i : uv.corner_uv) {
                 if (i >= uv.uvs.size()) return parse_error("UV index out of range");
@@ -385,7 +395,6 @@ Result<ProjectSnapshot> assemble(Parsed& p) {
             for (Index c : uv.face_chart) {
                 if (c >= uv.chart_count) return parse_error("UV chart id out of range");
             }
-            if (uv.tiles < 1 || uv.tiles > 1000) return parse_error("UV tile count out of range");
         }
         out.document.uv = std::make_shared<const Document::UvState>(std::move(s));
     }
@@ -524,6 +533,7 @@ Result<ProjectSnapshot> decode_project(std::string_view bytes) {
         std::memcpy(tag.data(), bytes.data() + at, 4);
         std::memcpy(&flags, bytes.data() + at + 4, 4);
         std::memcpy(&length, bytes.data() + at + 8, 8);
+        const std::size_t chunk_at = at;
         at += kChunkHeaderBytes;
         if (length > bytes.size() - at || bytes.size() - at - length < 4) return parse_error("a chunk is cut short");
         const std::string_view payload = bytes.substr(at, static_cast<std::size_t>(length));
@@ -531,7 +541,9 @@ Result<ProjectSnapshot> decode_project(std::string_view bytes) {
         std::memcpy(&stored, bytes.data() + at + length, 4);
         at += static_cast<std::size_t>(length) + 4;
         const std::string name(tag.data(), 4);
-        if (crc32(payload) != stored) return parse_error("chunk " + name + " is damaged (checksum mismatch)");
+        if (crc32(bytes.substr(chunk_at, kChunkHeaderBytes + payload.size())) != stored) {
+            return parse_error("chunk " + name + " is damaged (checksum mismatch)");
+        }
 
         Reader r(payload);
         auto once = [&](bool& seen) -> Status {
