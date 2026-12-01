@@ -9,6 +9,10 @@ struct ContentView: View {
     @State private var diagnosticsFiles: [URL] = []
     @State private var sharingDiagnostics = false
     @State private var newSculptShape: StartShape?
+    @State private var openingProject = false
+    @State private var projectExport: ProjectFile?
+    /// A project to open once the user agrees to replace the current sculpt.
+    @State private var pendingProject: URL?
     @State private var showGestures = false
     @State private var showAbout = false
     @AppStorage("leftHanded") private var leftHanded = false
@@ -19,6 +23,29 @@ struct ContentView: View {
             ViewportView(session: session)
                 .ignoresSafeArea()
                 .accessibilityIdentifier("viewport")
+                // Project files: on the viewport so they do not share a view with the mesh importer and exporter.
+                .fileImporter(isPresented: $openingProject, allowedContentTypes: [.cruthProject]) { result in
+                    if case let .success(url) = result { pendingProject = url }
+                }
+                .fileExporter(isPresented: Binding(get: { projectExport != nil },
+                                                   set: { if !$0 { projectExport?.discard(); projectExport = nil } }),
+                              document: projectExport,
+                              contentType: .cruthProject,
+                              defaultFilename: "Cruth Sculpt") { result in
+                    switch result {
+                    case .success: session.message = "Project saved"
+                    case let .failure(error): session.message = error.localizedDescription
+                    }
+                }
+                .alert("Open \u{201C}\(pendingProject?.deletingPathExtension().lastPathComponent ?? "")\u{201D}?",
+                       isPresented: Binding(get: { pendingProject != nil }, set: { if !$0 { pendingProject = nil } }),
+                       presenting: pendingProject) { url in
+                    Button("Open", role: .destructive) { session.openProject(url: url) }
+                        .accessibilityIdentifier("openProjectConfirmButton")
+                    Button("Cancel", role: .cancel) {}
+                } message: { _ in
+                    Text("The current sculpt is replaced. Save it as a project first to keep it.")
+                }
 
             if session.hideInterface {
                 // Hide Interface keeps one way back on screen, so nobody is stranded.
@@ -69,8 +96,9 @@ struct ContentView: View {
             }
         }
         .fileImporter(isPresented: $importing,
-                      allowedContentTypes: MeshFileFormat.allCases.map(\.contentType)) { result in
-            if case let .success(url) = result { session.open(url: url) }
+                      allowedContentTypes: MeshFileFormat.allCases.map(\.contentType) + [.cruthProject]) { result in
+            guard case let .success(url) = result else { return }
+            if url.pathExtension.lowercased() == "cruth" { pendingProject = url } else { session.open(url: url) }
         }
         .fileExporter(isPresented: Binding(get: { exportFile != nil }, set: { if !$0 { exportFile = nil } }),
                       document: exportFile,
@@ -93,9 +121,13 @@ struct ContentView: View {
                 .accessibilityIdentifier("newSculptConfirmButton")
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("The current sculpt and its autosave are discarded. Export it first to keep it.")
+            Text("The current sculpt and its autosave are discarded. Save it as a project first to keep it.")
         }
         .onChange(of: scenePhase) { _, phase in session.scenePhaseChanged(to: phase) }
+        // A .cruth opened from Files (or shared to Cruth) asks before it replaces the sculpt.
+        .onOpenURL { url in
+            if url.pathExtension.lowercased() == "cruth" { pendingProject = url } else { session.open(url: url) }
+        }
         .onAppear { TouchIndicator.shared.isEnabled = session.showTouches }
         .onChange(of: session.showTouches) { _, on in TouchIndicator.shared.isEnabled = on }
     }
@@ -110,6 +142,13 @@ struct ContentView: View {
                     }
                 }
                 .accessibilityIdentifier("newSculptButton")
+                Button("Open Project…", systemImage: "folder") { openingProject = true }
+                    .accessibilityIdentifier("openProjectButton")
+                Button("Save Project…", systemImage: "square.and.arrow.down.on.square") {
+                    session.saveProject { url in projectExport = ProjectFile(url: url) }
+                }
+                .accessibilityIdentifier("saveProjectButton")
+                Divider()
                 Button("Import…", systemImage: "square.and.arrow.down") { importing = true }
                 Menu("Export", systemImage: "square.and.arrow.up") {
                     ForEach(MeshFileFormat.allCases) { format in
@@ -289,11 +328,16 @@ struct ContentView: View {
         HStack(spacing: 2) {
             Button { session.stepLevel(by: -1) } label: { Image(systemName: "minus") }
                 .disabled(session.level == 0)
+                .accessibilityLabel("Level Down")
+                .accessibilityIdentifier("levelDownButton")
             Text("L\(session.level)/\(session.levelCount - 1)")
                 .font(.caption.monospacedDigit())
                 .frame(minWidth: 36)
+                .accessibilityIdentifier("levelIndicator")
             Button { session.stepLevel(by: 1) } label: { Image(systemName: "plus") }
                 .disabled(session.level >= session.levelCount - 1)
+                .accessibilityLabel("Level Up")
+                .accessibilityIdentifier("levelUpButton")
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Multires level")

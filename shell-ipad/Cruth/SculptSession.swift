@@ -235,7 +235,11 @@ final class SculptSession: ObservableObject {
     @Published private(set) var level = 0
     @Published private(set) var levelCount = 1
     @Published var lockBaseLevel = false {
-        didSet { if let document { cruth_document_set_base_locked(document, lockBaseLevel) } }
+        didSet {
+            guard let document else { return }
+            cruth_document_set_base_locked(document, lockBaseLevel)
+            if lockBaseLevel != oldValue { markDirty() }  // projects keep it
+        }
     }
     @Published var message: String?
 
@@ -377,7 +381,7 @@ final class SculptSession: ObservableObject {
             }
             retopo = handle
             cruth_retopo_set_mirror_x(handle, mirrorX, 0)
-            refreshRetopo()
+            refreshRetopo(edited: false)
         }
         mode = newMode
     }
@@ -390,6 +394,7 @@ final class SculptSession: ObservableObject {
             return
         case .guides:
             guideStrokes.append(points)
+            markDirty()  // projects keep guides
         case .retopo:
             guard let retopo else { return }
             let stroke = points.map { CruthVec3(x: $0.x, y: $0.y, z: $0.z) }
@@ -542,6 +547,7 @@ final class SculptSession: ObservableObject {
 
     func clearGuides() {
         guideStrokes.removeAll()
+        markDirty()
     }
 
     func relaxRetopo() {
@@ -575,7 +581,10 @@ final class SculptSession: ObservableObject {
 
     func cancelRetopo() {
         guard !isBusy else { return }  // Apply may still be reading the cage off the main thread
-        if let retopo { cruth_retopo_destroy(retopo) }
+        if let retopo {
+            cruth_retopo_destroy(retopo)
+            markDirty()  // the autosave must drop the cage too
+        }
         retopo = nil
         retopoEdges = []
         retopoStats = CruthRetopoStats()
@@ -588,8 +597,11 @@ final class SculptSession: ObservableObject {
         if mode == .retopo { mode = .sculpt }
     }
 
-    private func refreshRetopo() {
+    /// Re-reads the cage for the overlay. Every cage edit ends here, so it also
+    /// marks the session for autosave unless `edited` is false.
+    private func refreshRetopo(edited: Bool = true) {
         guard let retopo else { return }
+        if edited { markDirty() }
         retopoStats = cruth_retopo_stats(retopo)
         retopoCanUndo = cruth_retopo_can_undo(retopo)
         retopoCanRedo = cruth_retopo_can_redo(retopo)
@@ -667,15 +679,57 @@ final class SculptSession: ObservableObject {
         guard autosaveStore.exists else { return false }
         Log.autosave.info("Restore started")
         let start = Date()
-        guard let doc = autosaveStore.load() else {
+        guard let restored = autosaveStore.load() else {
             announce("The last session could not be restored and was set aside")
             return false
         }
-        replace(with: doc, status: CRUTH_OK)
+        lockBaseLevel = cruth_document_base_locked(restored.document)
+        replace(with: restored.document, status: CRUTH_OK)
+        if let project = restored.project {
+            adoptExtras(of: project)
+            cruth_project_destroy(project)
+        }
         restorePending = true
-        Log.autosave.info("Restore ended in \(Self.elapsed(since: start)): \(vertexCount) vertices, \(triangleCount) triangles")
-        announce(Self.restoredMessage)
+        Log.autosave.info("Restore ended in \(Self.elapsed(since: start)): \(vertexCount) vertices, \(triangleCount) triangles, " +
+                          "level \(level) of \(levelCount - 1), \(guideStrokes.count) guides, cage: \(retopo != nil)")
+        announce(restored.project != nil ? Self.restoredMessage : Self.restoredLegacyMessage)
         return true
+    }
+
+    /// Takes a loaded project's guide strokes and, when it has one, its
+    /// retopology cage. A cage only exists while Retopo mode is open (leaving the
+    /// mode discards it), so a saved cage means the user was in Retopo mode:
+    /// it reopens there, where it was left.
+    private func adoptExtras(of project: OpaquePointer) {
+        let points = cruth_project_guide_point_count(project)
+        let strokes = Int(cruth_project_guide_stroke_count(project))
+        var flat = [CruthVec3](repeating: CruthVec3(), count: points)
+        var sizes = [UInt32](repeating: 0, count: strokes)
+        let status = flat.withUnsafeMutableBufferPointer { pts in
+            sizes.withUnsafeMutableBufferPointer { counts in
+                cruth_project_copy_guides(project, pts.baseAddress, pts.count, counts.baseAddress, counts.count)
+            }
+        }
+        var guides: [[SIMD3<Float>]] = []
+        if status == CRUTH_OK {
+            var at = 0
+            for size in sizes {
+                guides.append(flat[at..<at + Int(size)].map { SIMD3($0.x, $0.y, $0.z) })
+                at += Int(size)
+            }
+        }
+        guideStrokes = guides
+        guard cruth_project_has_retopo(project), let document else { return }
+        var handle: OpaquePointer?
+        guard cruth_project_make_retopo(project, document, &handle) == CRUTH_OK, let handle else {
+            Log.autosave.error("The saved retopology cage could not be reopened: \(String(cString: cruth_last_error()))")
+            return
+        }
+        mirrorX = cruth_retopo_mirror_x(handle)  // before the handle is set, so the cage keeps its tolerance
+        retopo = handle
+        refreshRetopo(edited: false)
+        if !quadPenPending.isEmpty { retopoTool = .quadPen }  // taps were waiting: the quad pen was in use
+        mode = .retopo
     }
 
     /// True from a restore until its marker is removed (see AutosaveStore.restoreMarker).
@@ -723,9 +777,11 @@ final class SculptSession: ObservableObject {
         }
     }
 
-    /// The autosave keeps the current level's mesh only (see AutosaveStore).
-    static let restoredMessage =
-        "Restored your last session: current level only; undo, mask, guides and retopo cage are not kept"
+    /// The autosave is a project (see AutosaveStore): everything but the undo history comes back.
+    static let restoredMessage = "Restored your last session; undo history starts fresh"
+    /// An older build's autosave held the current level's mesh only.
+    static let restoredLegacyMessage =
+        "Restored your last session (saved by an older Cruth): current level only; undo history starts fresh"
 
     func open(url: URL) {
         guard !isBusy else { return }
@@ -1027,12 +1083,14 @@ final class SculptSession: ObservableObject {
         guard let document, !isBusy else { return }
         cruth_mask_clear(document)
         refresh()
+        markDirty()  // projects keep the mask
     }
 
     func invertMask() {
         guard let document, !isBusy else { return }
         cruth_mask_invert(document)
         refresh()
+        markDirty()
     }
 
     func printReport() -> CruthPrintReport? {
@@ -1121,10 +1179,11 @@ final class SculptSession: ObservableObject {
     private static let autosaveMinInterval: TimeInterval = AutosaveStore.delayOverride ?? 30
 
     private let autosaveStore = AutosaveStore.standard()
-    /// Writes run here, off the main thread. They write a snapshot of the mesh
-    /// taken on the main thread (cruth_document_snapshot, a copy), never the
-    /// document itself, so edits never wait for a write. A snapshot is never
-    /// taken during a stroke or a background command, so it never holds half an edit.
+    /// Writes run here, off the main thread. They write a capture of the session
+    /// taken on the main thread (cruth_project_capture: it shares the multires
+    /// stack with the undo history instead of copying it), never the document
+    /// itself, so edits never wait for a write. A capture is never taken during
+    /// a stroke or a background command, so it never holds half an edit.
     private let autosaveQueue = DispatchQueue(label: "org.cruth.autosave", qos: .utility)
     private var isSaving = false
     /// The document changed since the last autosave snapshot.
@@ -1183,8 +1242,8 @@ final class SculptSession: ObservableObject {
         autosaveTimer?.cancel()
         autosaveTimer = nil
         let snapshotStart = Date()
-        var snapshot: OpaquePointer?
-        let status = cruth_document_snapshot(document, &snapshot)
+        let snapshot = captureProject(document)
+        let status: CruthStatus = snapshot != nil ? CRUTH_OK : snapshotStatus
         let snapshotTime = Self.elapsed(since: snapshotStart)
         let task = BackgroundTask(name: "Autosave")
         pendingSaveTask?.end()
@@ -1209,7 +1268,7 @@ final class SculptSession: ObservableObject {
         autosaveQueue.async {
             let start = Date()
             let result = Result { try store.write(snapshot) }
-            cruth_mesh_destroy(snapshot)
+            cruth_project_destroy(snapshot)
             let seconds = String(format: "%.3f s", Date().timeIntervalSince(start))
             DispatchQueue.main.async {
                 self.isSaving = false
@@ -1228,6 +1287,107 @@ final class SculptSession: ObservableObject {
                 }
                 task.end()
                 if self.savePending { self.autosave(reason: "deferred") } else if self.dirty { self.scheduleAutosave() }
+            }
+        }
+    }
+
+    /// Status of the last failed captureProject.
+    private var snapshotStatus = CRUTH_OK
+
+    /// Captures the document, the guide strokes and the cage (when Retopo is
+    /// open) for a project file. Cheap: see cruth_project_capture.
+    private func captureProject(_ document: OpaquePointer) -> OpaquePointer? {
+        let points = guideStrokes.flatMap { $0 }.map { CruthVec3(x: $0.x, y: $0.y, z: $0.z) }
+        let sizes = guideStrokes.map { UInt32($0.count) }
+        var project: OpaquePointer?
+        snapshotStatus = points.withUnsafeBufferPointer { pts in
+            sizes.withUnsafeBufferPointer { counts in
+                cruth_project_capture(document, pts.baseAddress, counts.baseAddress, UInt32(counts.count), retopo, &project)
+            }
+        }
+        return snapshotStatus == CRUTH_OK ? project : nil
+    }
+
+    // MARK: Project files
+
+    /// Writes the session as a .cruth file in the temp folder off the main
+    /// thread (the capture is cheap; the write is not), then hands the file to
+    /// `completion` for the system file exporter.
+    func saveProject(completion: @escaping (URL) -> Void) {
+        guard let document, !isBusy else { return }
+        if inStroke { endStroke() }
+        let start = Date()
+        guard let project = captureProject(document) else {
+            report(snapshotStatus, "Save project")
+            return
+        }
+        Log.commands.info("Save project started: capture \(Self.elapsed(since: start)) on the main thread")
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Save \(UUID().uuidString)")
+        let url = folder.appendingPathComponent("Cruth Sculpt.cruth")
+        isBusy = true
+        busyLabel = "Saving project…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var status = CRUTH_ERROR_IO
+            if (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil {
+                status = cruth_project_save(project, url.path(percentEncoded: false))
+            }
+            cruth_project_destroy(project)
+            let detail = String(cString: cruth_last_error())
+            DispatchQueue.main.async {
+                self.isBusy = false
+                if status == CRUTH_OK {
+                    let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0
+                    Log.commands.info("Save project ended in \(Self.elapsed(since: start)): \(bytes) bytes")
+                    completion(url)
+                } else {
+                    let summary = String(cString: cruth_status_string(status))
+                    self.message = detail.isEmpty ? summary : "\(summary): \(detail)"
+                    Log.commands.error("Save project failed: \(summary): \(detail)")
+                }
+                self.autosaveIfPending()
+            }
+        }
+    }
+
+    /// Replaces the session with a .cruth project: every level and the level it
+    /// was saved at, mask, seams and UVs, guides, and a cage (reopening Retopo).
+    /// Loads off the main thread; the caller asks the user first.
+    func openProject(url: URL) {
+        guard !isBusy else { return }
+        if inStroke { endStroke() }
+        let start = Date()
+        isBusy = true
+        busyLabel = "Opening project…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            // File names can be personal, so the log gets the size only.
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path(percentEncoded: false)))?[.size] as? Int ?? 0
+            var loaded: OpaquePointer?
+            var made: OpaquePointer?
+            var result = cruth_project_load(url.path(percentEncoded: false), &loaded)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            if result == CRUTH_OK, let loaded { result = cruth_project_make_document(loaded, &made) }
+            let detail = String(cString: cruth_last_error())
+            let project = loaded, doc = made, status = result
+            DispatchQueue.main.async {
+                self.isBusy = false
+                defer { if let project { cruth_project_destroy(project) } }
+                guard status == CRUTH_OK, let doc, let project else {
+                    let summary = String(cString: cruth_status_string(status))
+                    self.message = detail.isEmpty ? summary.capitalized : "\(summary.capitalized): \(detail)"
+                    Log.commands.error("Open project (\(size) bytes) failed: \(summary): \(detail)")
+                    return
+                }
+                if self.mode == .retopo { self.cancelRetopo() }
+                self.lockBaseLevel = cruth_document_base_locked(doc)
+                self.replace(with: doc, status: CRUTH_OK)
+                self.guideStrokes = []
+                self.adoptExtras(of: project)
+                self.markDirty()  // the autosave follows the opened project
+                self.message = "Opened \(url.deletingPathExtension().lastPathComponent)"
+                Log.commands.info("Open project ended in \(Self.elapsed(since: start)): \(self.vertexCount) vertices, " +
+                                  "level \(self.level) of \(self.levelCount - 1), \(self.guideStrokes.count) guides")
+                self.autosaveIfPending()
             }
         }
     }
