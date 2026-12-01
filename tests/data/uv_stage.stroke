@@ -1,0 +1,30 @@
+# UV and bake stage on a unit quad sphere, replayed by `cruth-cli sculpt` from
+# the output directory: detail on two multires levels, seams painted on the
+# base level, unwrap, then bake the finest level onto the base.
+# SPDX-License-Identifier: MIT
+subdivide 2
+brush standard radius 0.3 strength 1
+stroke
+p -0.4 0.92 0.0
+p 0.0 1.0 0.0
+p 0.4 0.92 0.0
+end
+
+# A seam loop round the equator, then a cut up the front towards the pole.
+seam
+p 1 0 0
+p 0 0 1
+p -1 0 0
+p 0 0 -1
+p 1 0 0
+end
+seam
+p 0 0 1
+p 0 0.7 0.7
+end
+# A tapped edge, taken back with undo.
+seam-tap 0.7 0.7 0
+undo
+
+unwrap 256
+bake . uvsphere size 256 maps normal,height,ao ao-samples 8

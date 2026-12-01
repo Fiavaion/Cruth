@@ -35,7 +35,15 @@ run(${CLI} unwrap ${WORK}/low.obj ${WORK}/low_uv.obj --resolution 256)
 run(${CLI} unwrap ${WORK}/quads.obj ${WORK}/quads_uv.obj --resolution 256)
 run(${CLI} bake ${WORK}/quads_uv.obj ${WORK}/smooth.obj ${WORK}/quadhead --resolution 128 --maps normal,height)
 run(${CLI} bake ${WORK}/low_uv.obj ${WORK}/smooth.obj ${WORK}/head --resolution 256 --maps normal,height,vdm,ao --ao-samples 8)
+# UV and bake stage on the document: seams on the base level, unwrap, bake the finest level.
+execute_process(COMMAND ${CLI} sculpt ${WORK}/base.obj ${UV_SCRIPT} ${WORK}/uvsphere_level.obj
+  WORKING_DIRECTORY ${WORK} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+message(STATUS "${out}${err}")
+if(NOT rc EQUAL 0 OR NOT out MATCHES "unwrap: 1536 base faces" OR out MATCHES "single level"
+   OR NOT EXISTS ${WORK}/uvsphere.obj OR NOT EXISTS ${WORK}/uvsphere_normal.png)
+  message(FATAL_ERROR "UV stage script (${rc})")
+endif()
 if(PYTHON)
-  file(GLOB maps ${WORK}/head_*)
+  file(GLOB maps ${WORK}/head_* ${WORK}/uvsphere_*.png ${WORK}/uvsphere_*.exr)
   run(${PYTHON} ${CHECKER} ${maps})
 endif()

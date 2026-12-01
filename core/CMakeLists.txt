@@ -20,6 +20,7 @@ add_library(cruth_core STATIC
   src/subdivide.cpp
   src/tangents.cpp
   src/uv.cpp
+  src/uv_stage.cpp
   src/voxel_remesh.cpp
 )
 add_library(Cruth::core ALIAS cruth_core)

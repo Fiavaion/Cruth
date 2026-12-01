@@ -288,6 +288,159 @@ CruthStatus cruth_document_export_game_asset(CruthDocument* doc, const char* dir
                                              uint64_t target_triangles, int32_t texture_size,
                                              CruthAssetReport* report);
 
+/* UV and bake stage (PRD U-01..U-04, K-01, K-02) ---------------------------
+ *
+ * Seams and UVs belong to the base level (level 0), the low-poly game mesh;
+ * the bake source is the most detailed level. Seam edits, clear and unwrap are
+ * document undo steps (cruth_undo / cruth_redo). Topology commands (voxel and
+ * quad remesh, decimate, retopology apply, print repair) start with no
+ * seams and no UVs, and undoing them brings both back; subdivide and level
+ * changes keep them. Editing seams keeps the UVs but marks them stale until
+ * the next unwrap.
+ *
+ * Positions are level 0's: show level 0 (cruth_document_set_level) while
+ * painting seams or drawing the textured base. Points on another level still
+ * snap to the nearest base vertices and edges. The copy and count functions
+ * never end a stroke in progress; the seam, unwrap and bake commands do.
+ *
+ * Threading: every function here runs on the thread that owns the document,
+ * except that cruth_document_unwrap and cruth_document_bake may run on a
+ * background thread while nothing else touches the document (as
+ * cruth_document_export_game_asset). A CruthBake is independent of the
+ * document: read, export and destroy it from any one thread at a time. */
+
+typedef struct CruthSeamEdit {
+    uint64_t edges_changed;    /* seam edges added, or removed when erasing */
+    uint64_t segments_skipped; /* stroke steps with no edge path within the search bound */
+} CruthSeamEdit;
+
+/* Paints (erase = false) or erases seam edges along a polyline of points on the
+ * base mesh: each point snaps to its nearest base vertex and consecutive
+ * vertices join along the shortest edge path (at most 3x the straight distance
+ * plus two mean edge lengths). One undo step when anything changed. result is
+ * nullable. count must be >= 1. */
+CruthStatus cruth_seam_paint(CruthDocument* doc, const CruthVec3* points, uint32_t count, bool erase,
+                             CruthSeamEdit* result);
+/* Adds or erases the base edge nearest to point (a tap). One undo step when it changed. */
+CruthStatus cruth_seam_tap(CruthDocument* doc, CruthVec3 point, bool erase, CruthSeamEdit* result);
+/* Removes every seam edge (one undo step; a no-op without seams). */
+CruthStatus cruth_seam_clear(CruthDocument* doc);
+size_t cruth_seam_count(const CruthDocument* doc);
+/* Seam edges as 3D segments at level-0 positions for an overlay: 6 floats per
+ * edge (a xyz, b xyz). Returns the edge count; writes at most float_capacity / 6
+ * edges (out may be NULL to ask for the count). */
+size_t cruth_seam_copy_segments(const CruthDocument* doc, float* out, size_t float_capacity);
+/* Seam edges as base vertex index pairs (a < b): writes cruth_seam_count * 2 indices. */
+CruthStatus cruth_seam_copy_indices(const CruthDocument* doc, uint32_t* out, size_t index_capacity);
+
+typedef struct CruthUnwrapOptions {
+    int32_t resolution;            /* texture size per tile, for padding: 64..8192 */
+    int32_t padding_texels;        /* 0..64 */
+    int32_t tiles;                 /* UDIM tiles: 1..4 */
+    float max_chart_angle_degrees; /* normal cone half-angle per chart: 1..180 */
+} CruthUnwrapOptions;
+
+typedef struct CruthUnwrapStats {
+    uint64_t charts;
+    int32_t tiles;
+    float texels_per_unit; /* texel density at the unwrap resolution */
+    float utilisation;     /* chart area / tile area, averaged over tiles */
+    float max_stretch;     /* worst per-face area ratio, >= 1 */
+    float padding_texels;  /* padding as packed */
+    bool padding_met;
+} CruthUnwrapStats;
+
+/* resolution 2048, padding 4, tiles 1, angle 60. */
+CruthUnwrapOptions cruth_unwrap_options_default(void);
+/* Unwraps level 0 with the painted seams (charts never cross them) and stores
+ * the UVs as one undo step. options NULL = defaults; stats nullable. */
+CruthStatus cruth_document_unwrap(CruthDocument* doc, const CruthUnwrapOptions* options, CruthUnwrapStats* stats);
+bool cruth_document_has_uv(const CruthDocument* doc);
+/* True when seams changed after the stored unwrap. */
+bool cruth_document_uv_stale(const CruthDocument* doc);
+/* Stats of the stored UVs (all zero without UVs). */
+CruthUnwrapStats cruth_document_unwrap_stats(const CruthDocument* doc);
+/* Changes whenever seams, UVs or the stale flag change, including by undo and
+ * topology commands. Corner buffers carry positions too: re-copy them when
+ * this or cruth_document_geometry_revision changes. */
+uint64_t cruth_document_uv_revision(const CruthDocument* doc);
+
+/* Floats per corner in cruth_uv_copy_corners. */
+#define CRUTH_UV_CORNER_FLOATS 13
+/* De-indexed triangle corners of level 0 for a textured draw (no index buffer):
+ * 3 per triangle, polygons fan-triangulated (0, i, i + 1) face by face, the
+ * same triangulation the bake uses. 0 without UVs. */
+size_t cruth_uv_corner_count(const CruthDocument* doc);
+/* Writes corner_count * 13 floats per corner, in this order: position xyz,
+ * normal xyz (area-weighted vertex normal, the bake's), uv, MikkTSpace tangent
+ * xyz (unit, perpendicular to the normal), tangent sign (+1 or -1; bitangent =
+ * sign * cross(normal, tangent)), chart id (as a float). UDIM tile t has
+ * u in [t, t + 1). Fails without UVs. */
+CruthStatus cruth_uv_copy_corners(const CruthDocument* doc, float* out, size_t float_capacity);
+
+/* Floats per segment in cruth_uv_copy_edges. */
+#define CRUTH_UV_EDGE_FLOATS 5
+/* Polygon edges in UV space for a 2D layout view, cached per uv revision: an
+ * edge inside a chart appears once; a chart border or mesh boundary appears
+ * once per side (its UVs differ per side). 0 without UVs. */
+size_t cruth_uv_edge_count(const CruthDocument* doc);
+/* Writes edge_count * 5 floats: u0, v0, u1, v1, border (1 = chart border, 0 = interior). */
+CruthStatus cruth_uv_copy_edges(const CruthDocument* doc, float* out, size_t float_capacity);
+
+typedef struct CruthBake CruthBake;
+
+/* Bake map bits; also the map argument of cruth_bake_copy_rgba8 (one bit). */
+enum {
+    CRUTH_BAKE_MAP_NORMAL = 1 << 0, /* tangent-space normal, OpenGL (+Y), MikkTSpace */
+    CRUTH_BAKE_MAP_HEIGHT = 1 << 1, /* signed distance along the low normal (object units) */
+    CRUTH_BAKE_MAP_AO = 1 << 2,     /* ambient occlusion, 1 = open */
+    CRUTH_BAKE_MAP_VDM = 1 << 3,    /* tangent-space vector displacement (object units) */
+};
+
+typedef struct CruthBakeOptions {
+    int32_t texture_size; /* texels per tile side: 64..8192 */
+    uint32_t maps;        /* CRUTH_BAKE_MAP_* bits, at least one */
+    int32_t ao_samples;   /* 1..256 */
+    float max_distance;   /* cage offset and ray range; 0 = auto (3% of the sculpt's diagonal) */
+} CruthBakeOptions;
+
+typedef struct CruthBakeReport {
+    uint64_t triangles; /* low (level 0) triangles */
+    uint64_t charts;
+    uint64_t texels;    /* covered texels across tiles */
+    uint64_t misses;    /* covered texels whose ray found no sculpt surface */
+    int32_t tiles;
+    int32_t texture_size;
+    uint32_t maps;      /* CRUTH_BAKE_MAP_* bits baked */
+    float max_distance; /* cage distance used */
+    float height_min, height_max; /* height map range (0 when not baked) */
+    bool self_bake; /* the document has one level: the base was baked onto itself, so
+                       the maps are flat. Add detail levels, or retopologise with Keep
+                       Detail, first. */
+    bool uv_stale;  /* seams changed after the unwrap this bake used */
+} CruthBakeReport;
+
+/* 2048, normal + height + AO, 32 AO samples, auto distance. */
+CruthBakeOptions cruth_bake_options_default(void);
+/* Bakes the most detailed level onto level 0 with the stored UVs. Does not change
+ * the document or its history. No UVs yet: CRUTH_ERROR_INVALID_ARGUMENT (and
+ * cruth_last_error says to unwrap first). On success *out owns the result. */
+CruthStatus cruth_document_bake(CruthDocument* doc, const CruthBakeOptions* options, CruthBake** out);
+CruthBakeReport cruth_bake_report(const CruthBake* bake);
+/* Writes texture_size * texture_size * 4 bytes of 8-bit RGBA (rows top-down,
+ * v = 1 at the top) for one map (a single CRUTH_BAKE_MAP_* bit) and tile.
+ * Normal: RGB as stored. AO: grey. Height (grey) and VDM (RGB): each channel is
+ * round(255 * (0.5 + value / (2 * m))), m = the largest |value| in that image, so
+ * 128 is no offset. Alpha is 255. */
+CruthStatus cruth_bake_copy_rgba8(const CruthBake* bake, uint32_t map, int32_t tile, uint8_t* out,
+                                  size_t byte_capacity);
+/* Writes <name>.obj (triangles with vt and vn, as baked) and the maps into an
+ * existing directory: <name>_normal.png (16-bit), <name>_ao.png (8-bit),
+ * <name>_height.exr and <name>_vdm.exr (32-bit float); with more than one tile,
+ * <name>_<map>.<1001 + tile>.<ext>. file_count is nullable. */
+CruthStatus cruth_bake_export(const CruthBake* bake, const char* directory, const char* name, uint64_t* file_count);
+void cruth_bake_destroy(CruthBake* bake);
+
 /* Print -------------------------------------------------------------------- */
 
 CruthStatus cruth_document_check_print(const CruthDocument* doc, CruthPrintReport* report);

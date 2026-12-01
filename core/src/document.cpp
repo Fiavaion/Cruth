@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "cruth/document.hpp"
 
+#include <algorithm>
+#include <iterator>
+
 #include "cruth/bake.hpp"
 #include "cruth/mesh_io.hpp"
 #include "cruth/primitives.hpp"
@@ -59,13 +62,15 @@ void Document::commit_level() {
 
 Document::Snapshot Document::snapshot() {
     commit_level();
-    if (!cached_snapshot_) cached_snapshot_ = std::make_shared<const State>(State{multires_, level_});
+    if (!cached_snapshot_) cached_snapshot_ = std::make_shared<const State>(State{multires_, level_, uv_});
     return cached_snapshot_;
 }
 
 void Document::restore(const Snapshot& state) {
     multires_ = state->stack;
     level_ = state->level;
+    uv_ = state->uv;
+    ++uv_revision_;
     cached_snapshot_ = state;
     mesh_ = multires_.level(level_);
     sculptor_.rebuild();
@@ -81,7 +86,7 @@ void Document::apply_state(State state, std::string label) {
 }
 
 void Document::set_mesh(Mesh mesh, std::string label) {
-    State next{MultiresStack(std::move(mesh)), 0};
+    State next{MultiresStack(std::move(mesh)), 0, nullptr};  // new topology: no seams, no UVs
     next.stack.set_base_locked(multires_.base_locked());
     apply_state(std::move(next), std::move(label));
 }
@@ -103,7 +108,7 @@ void Document::end_stroke() {
 Status Document::subdivide(int levels) {
     if (levels < 1) return Error{ErrorCode::InvalidArgument, "levels must be >= 1"};
     commit_level();
-    State next{multires_, 0};
+    State next{multires_, 0, uv_};  // level 0 keeps its topology, so seams and UVs stay
     for (int i = 0; i < levels; ++i) {
         auto status = next.stack.add_level();
         if (!status) return status;
@@ -117,7 +122,7 @@ Status Document::set_level(int level) {
     if (level < 0 || level >= level_count()) return Error{ErrorCode::InvalidArgument, "no such multires level"};
     if (level == level_) return Status::ok();
     commit_level();
-    State next{multires_, level};
+    State next{multires_, level, uv_};
     apply_state(std::move(next), "Level " + std::to_string(level));
     return Status::ok();
 }
@@ -137,7 +142,7 @@ Status Document::replace_keeping_detail(Mesh low, int detail_levels, std::string
     }
     commit_level();
     const Mesh& sculpt = multires_.level(multires_.top());
-    State next{MultiresStack(std::move(low)), 0};
+    State next{MultiresStack(std::move(low)), 0, nullptr};  // new topology: no seams, no UVs
     next.stack.set_base_locked(multires_.base_locked());
     if (detail_levels > 0) {
         for (int i = 0; i < detail_levels; ++i) {
@@ -198,12 +203,51 @@ RepairLog Document::repair_for_print(const RepairOptions& options) {
     return log;
 }
 
+namespace {
+
+Result<BakedAsset> bake_asset(Mesh low, UVSet uv, const Mesh& high, std::span<const BakeMap> maps,
+                              const BakeOptions& options) {
+    BakedAsset asset;
+    auto baked = bake(low, uv, high, maps, options, &asset.stats);
+    if (!baked) return baked.error();
+    asset.maps = std::move(baked).value();
+    asset.low = std::move(low);
+    asset.uv = std::move(uv);
+    asset.resolution = std::clamp(options.resolution, 16, 8192);
+    return asset;
+}
+
+}  // namespace
+
+Result<std::vector<std::string>> write_baked_asset(const BakedAsset& asset, const std::string& directory,
+                                                   const std::string& name) {
+    std::vector<std::string> files;
+    const std::string base = directory + "/" + name;
+    // Triangles and vn, to match what the normal map was baked against.
+    auto s = write_file_bytes(base + ".obj", write_baked_asset_obj(asset.low, asset.uv));
+    if (!s) return s.error();
+    files.push_back(base + ".obj");
+    const bool udim = asset.uv.tiles > 1;
+    for (const auto& m : asset.maps) {
+        const bool displacement = m.map == BakeMap::Height || m.map == BakeMap::VectorDisplacement;
+        const std::string tile = udim ? "." + std::to_string(1001 + m.tile) : "";
+        const std::string path = base + "_" + bake_map_name(m.map) + tile + (displacement ? ".exr" : ".png");
+        const ImageFormat fmt = displacement                           ? ImageFormat::ExrFloat
+                                : m.map == BakeMap::AmbientOcclusion ? ImageFormat::Png8
+                                                                     : ImageFormat::Png16;
+        auto w = write_image(m.image, path, fmt);
+        if (!w) return w.error();
+        files.push_back(path);
+    }
+    return files;
+}
+
 Result<GameAssetReport> Document::export_game_asset(const std::string& directory, const GameAssetOptions& options) {
     commit_level();
     const Mesh& high = multires_.level(multires_.top());
     DecimateOptions d;
     d.target_triangles = std::max<std::size_t>(options.target_triangles, 16);
-    const Mesh low = high.triangle_count() > d.target_triangles ? cruth::decimate(high, d) : high;
+    Mesh low = high.triangle_count() > d.target_triangles ? cruth::decimate(high, d) : high;
 
     UnwrapOptions u;
     u.resolution = options.texture_size;
@@ -216,30 +260,161 @@ Result<GameAssetReport> Document::export_game_asset(const std::string& directory
     BakeOptions b;
     b.resolution = options.texture_size;
     b.ao_samples = options.ao_samples;
-    BakeStats bstats;
-    auto baked = bake(low, uv.value(), high, maps, b, &bstats);
-    if (!baked) return baked.error();
+    auto asset = bake_asset(std::move(low), std::move(uv).value(), high, maps, b);
+    if (!asset) return asset.error();
+    auto files = write_baked_asset(asset.value(), directory, options.name);
+    if (!files) return files.error();
 
     GameAssetReport report;
-    report.triangles = low.triangle_count();
+    report.triangles = asset.value().low.triangle_count();
     report.charts = ustats.charts;
-    report.texels = bstats.texels;
-    report.misses = bstats.misses;
-    const std::string base = directory + "/" + options.name;
-    // Triangles and vn, to match what the normal map was baked against.
-    auto s = write_file_bytes(base + ".obj", write_baked_asset_obj(low, uv.value()));
-    if (!s) return s.error();
-    report.files.push_back(base + ".obj");
-    for (const auto& m : baked.value()) {
-        const bool height = m.map == BakeMap::Height;
-        const std::string path = base + "_" + bake_map_name(m.map) + (height ? ".exr" : ".png");
-        const ImageFormat fmt =
-            height ? ImageFormat::ExrFloat : (m.map == BakeMap::AmbientOcclusion ? ImageFormat::Png8 : ImageFormat::Png16);
-        auto w = write_image(m.image, path, fmt);
-        if (!w) return w.error();
-        report.files.push_back(path);
-    }
+    report.texels = asset.value().stats.texels;
+    report.misses = asset.value().stats.misses;
+    report.files = std::move(files).value();
     return report;
+}
+
+// UV and bake stage ----------------------------------------------------------
+
+const Mesh& Document::base_mesh() {
+    commit_level();
+    return multires_.level(0);
+}
+
+const std::vector<MeshEdge>& Document::seams() const {
+    static const std::vector<MeshEdge> kNone;
+    return uv_ ? uv_->seams : kNone;
+}
+
+const UVSet* Document::base_uv() const { return uv_ && uv_->uv ? &*uv_->uv : nullptr; }
+bool Document::uv_stale() const { return uv_ && uv_->stale; }
+
+const UnwrapStats& Document::unwrap_stats() const {
+    static const UnwrapStats kNone;
+    return uv_ && uv_->uv ? uv_->stats : kNone;
+}
+
+void Document::set_uv_state(UvSnapshot uv) {
+    uv_ = std::move(uv);
+    ++uv_revision_;
+    cached_snapshot_.reset();  // snapshots carry the UV state
+}
+
+void Document::apply_uv_state(UvState next, std::string label) {
+    commit_level();
+    UvSnapshot before = uv_;
+    UvSnapshot after = std::make_shared<const UvState>(std::move(next));
+    set_uv_state(after);
+    push({std::move(label), UvSwap{std::move(before), std::move(after)}});
+}
+
+const TriangleBVH& Document::base_bvh() {
+    const Mesh& base = base_mesh();
+    if (base_bvh_key_ != topology_revision_) {
+        base_bvh_.build(base);
+        base_adjacency_ = VertexAdjacency::build(base);
+        base_bvh_key_ = topology_revision_;
+        base_bvh_geometry_ = geometry_revision();
+    } else if (base_bvh_geometry_ != geometry_revision()) {
+        base_bvh_.refit(base.positions);
+        base_bvh_geometry_ = geometry_revision();
+    }
+    return base_bvh_;
+}
+
+Result<SeamEdit> Document::edit_seams(std::span<const MeshEdge> edges, bool erase, std::string label) {
+    const std::size_t vertices = base_mesh().vertex_count();
+    std::vector<MeshEdge> change;
+    change.reserve(edges.size());
+    for (auto [a, b] : edges) {
+        if (a == b || a >= vertices || b >= vertices) return Error{ErrorCode::InvalidArgument, "seam edge out of range"};
+        change.push_back({std::min(a, b), std::max(a, b)});
+    }
+    std::sort(change.begin(), change.end());
+    change.erase(std::unique(change.begin(), change.end()), change.end());
+
+    const std::vector<MeshEdge>& current = seams();
+    std::vector<MeshEdge> next;
+    if (erase) {
+        std::set_difference(current.begin(), current.end(), change.begin(), change.end(), std::back_inserter(next));
+    } else {
+        std::set_union(current.begin(), current.end(), change.begin(), change.end(), std::back_inserter(next));
+    }
+    SeamEdit edit;
+    edit.edges_changed = erase ? current.size() - next.size() : next.size() - current.size();
+    if (edit.edges_changed == 0) return edit;
+    UvState state = uv_ ? *uv_ : UvState{};
+    state.seams = std::move(next);
+    state.stale = state.uv.has_value();
+    apply_uv_state(std::move(state), std::move(label));
+    return edit;
+}
+
+Result<SeamEdit> Document::paint_seam(std::span<const Vec3> points, bool erase) {
+    if (points.empty()) return Error{ErrorCode::InvalidArgument, "seam stroke has no points"};
+    const TriangleBVH& tree = base_bvh();
+    const SeamPath path = seam_path(multires_.level(0), base_adjacency_, tree, points);
+    auto edit = edit_seams(path.edges, erase, erase ? "Erase seam" : "Paint seam");
+    if (edit) edit.value().segments_skipped = path.segments_skipped;
+    return edit;
+}
+
+Result<SeamEdit> Document::tap_seam(Vec3 point, bool erase) {
+    const TriangleBVH& tree = base_bvh();
+    const MeshEdge e = nearest_edge(multires_.level(0), tree, point);
+    if (e.first == kInvalidIndex) return Error{ErrorCode::InvalidArgument, "the base mesh has no edges"};
+    return edit_seams(std::span<const MeshEdge>(&e, 1), erase, erase ? "Erase seam" : "Add seam");
+}
+
+void Document::clear_seams() {
+    if (seams().empty()) return;
+    UvState state = *uv_;
+    state.seams.clear();
+    state.stale = state.uv.has_value();
+    apply_uv_state(std::move(state), "Clear seams");
+}
+
+Result<UnwrapStats> Document::unwrap(UnwrapOptions options) {
+    const Mesh& base = base_mesh();
+    options.seams = seams();
+    options.face_groups.clear();
+    UvState state;
+    auto uv = auto_unwrap(base, options, &state.stats);
+    if (!uv) return uv.error();
+    state.seams = seams();
+    state.uv = std::move(uv).value();
+    UnwrapStats stats = state.stats;
+    apply_uv_state(std::move(state), "Unwrap");
+    return stats;
+}
+
+const std::vector<float>& Document::uv_layout() const {
+    if (uv_layout_revision_ != uv_revision_) {
+        const UVSet* uv = base_uv();
+        uv_layout_ = uv ? uv_layout_segments(multires_.level(0), *uv) : std::vector<float>{};
+        uv_layout_revision_ = uv_revision_;
+    }
+    return uv_layout_;
+}
+
+Result<BakedAsset> Document::bake(const DocumentBakeOptions& options) {
+    if (options.maps.empty()) return Error{ErrorCode::InvalidArgument, "bake: no maps requested"};
+    if (options.resolution < 16 || options.resolution > 8192) {
+        return Error{ErrorCode::InvalidArgument, "bake: texture size must be 16..8192"};
+    }
+    const Mesh& low = base_mesh();
+    const UVSet* uv = base_uv();
+    if (!uv) return Error{ErrorCode::InvalidArgument, "bake: the base level has no UVs yet; unwrap first"};
+    if (!uv->matches(low)) return Error{ErrorCode::Internal, "bake: stored UVs do not match the base level"};
+    BakeOptions b;
+    b.resolution = options.resolution;
+    b.ao_samples = std::max(1, options.ao_samples);
+    b.max_distance = std::max(0.0f, options.max_distance);
+    auto asset = bake_asset(low, *uv, multires_.level(multires_.top()), options.maps, b);
+    if (!asset) return asset.error();
+    asset.value().self_bake = level_count() == 1;
+    asset.value().uv_stale = uv_stale();
+    return asset;
 }
 
 PrintReport Document::check_printability() const { return cruth::check_printability(mesh_, &bvh()); }
@@ -286,6 +461,8 @@ bool Document::undo() {
     Entry& e = history_[--cursor_];
     if (auto* d = std::get_if<SculptDelta>(&e.change)) {
         sculptor_.apply(*d, false);
+    } else if (auto* u = std::get_if<UvSwap>(&e.change)) {
+        set_uv_state(u->before);
     } else {
         restore(std::get<StateSwap>(e.change).before);
     }
@@ -298,6 +475,8 @@ bool Document::redo() {
     Entry& e = history_[cursor_++];
     if (auto* d = std::get_if<SculptDelta>(&e.change)) {
         sculptor_.apply(*d, true);
+    } else if (auto* u = std::get_if<UvSwap>(&e.change)) {
+        set_uv_state(u->after);
     } else {
         restore(std::get<StateSwap>(e.change).after);
     }
