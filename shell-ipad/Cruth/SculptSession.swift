@@ -42,13 +42,14 @@ enum BrushKind: String, CaseIterable, Identifiable {
 
 /// What a Pencil stroke does.
 enum WorkMode: String, CaseIterable, Identifiable {
-    case sculpt, guides, retopo
+    case sculpt, guides, retopo, uv
     var id: String { rawValue }
     var title: String {
         switch self {
         case .sculpt: return "Sculpt"
         case .guides: return "Guides"
         case .retopo: return "Retopo"
+        case .uv: return "UV"
         }
     }
 }
@@ -291,6 +292,33 @@ final class SculptSession: ObservableObject {
     /// Bumped when a new mesh replaces the old one, so the viewport can re-frame.
     @Published private(set) var documentGeneration = 0
 
+    // UV and bake stage (PRD U-01..U-04, K-01, K-02); the behaviour, and the only writes
+    // to the state below the settings, are in UVStage.swift.
+    @Published var seamErase = false
+    @Published var uvSurface: UVSurface = .plain
+    @Published var bakeNormal = true
+    @Published var bakeHeight = true
+    @Published var bakeAO = true
+    @Published var bakeSize = 2048
+    @Published var seamCount = 0
+    @Published var seamSegments: [SIMD3<Float>] = []  // pairs of edge endpoints, level 0
+    @Published var uvStale = false
+    @Published var unwrapStats: CruthUnwrapStats?
+    /// Which UVs are stored (nil: none); see UVIdentity.
+    @Published var uvIdentity: UVIdentity?
+    @Published var uvLayout: UVLayout?
+    @Published var bakeReport: CruthBakeReport?
+    /// Bumped whenever the bake handle changes, so the renderer re-uploads its textures.
+    @Published var bakeSerial = 0
+    /// Owned here; read on the main thread, or by one background command at a time.
+    var bake: OpaquePointer?
+    var bakeIdentity: UVIdentity?
+    var uvRevisionSeen: (generation: Int, revision: UInt64)?
+    var uvLayoutSerial = 0
+    /// The level UV mode left on entry, and the document undo steps made since.
+    var uvEntryLevel = 0
+    var uvStepsSinceEntry = 0
+
     private var brushBeforeSqueeze: BrushKind?
     private var memoryWarningObserver: NSObjectProtocol?
     /// Only the first failing call of a stroke is logged, so a broken stroke cannot flood the log.
@@ -322,6 +350,7 @@ final class SculptSession: ObservableObject {
     deinit {
         if let memoryWarningObserver { NotificationCenter.default.removeObserver(memoryWarningObserver) }
         if let retopo { cruth_retopo_destroy(retopo) }
+        if let bake { cruth_bake_destroy(bake) }
         if let document { cruth_document_destroy(document) }
     }
 
@@ -353,6 +382,8 @@ final class SculptSession: ObservableObject {
         Log.input.info("Mode \(mode.title) -> \(newMode.title)")
         if inStroke { endStroke() }  // a sculpt stroke still under a finger ends here
         if mode == .retopo { cancelRetopo() }
+        if mode == .uv { leaveUVMode() }
+        if newMode == .uv { enterUVMode() }
         if newMode == .retopo {
             guard let document else { return }
             var handle: OpaquePointer?
@@ -371,7 +402,7 @@ final class SculptSession: ObservableObject {
     func completePath(_ points: [SIMD3<Float>], viewDirection: SIMD3<Float>) {
         guard points.count >= 2, !isBusy else { return }
         switch mode {
-        case .sculpt:
+        case .sculpt, .uv:  // UV strokes go to seamPath
             return
         case .guides:
             guideStrokes.append(points)
@@ -710,6 +741,8 @@ final class SculptSession: ObservableObject {
             report(status, "Load document")
             return
         }
+        if mode == .uv { mode = .sculpt }  // the new document has no seams, UVs or bake to show
+        resetUVStage()
         if let document { cruth_document_destroy(document) }
         document = doc
         cruth_document_set_base_locked(doc, lockBaseLevel)
@@ -796,6 +829,7 @@ final class SculptSession: ObservableObject {
     func undo() {
         guard !isBusy else { return }
         if inStroke { endStroke() }
+        if mode == .uv { return uvUndo(redo: false) }
         if let retopo {
             if cruth_retopo_undo(retopo) { refreshRetopo() }
             return
@@ -810,6 +844,7 @@ final class SculptSession: ObservableObject {
     func redo() {
         guard !isBusy else { return }
         if inStroke { endStroke() }
+        if mode == .uv { return uvUndo(redo: true) }
         if let retopo {
             if cruth_retopo_redo(retopo) { refreshRetopo() }
             return
@@ -886,9 +921,10 @@ final class SculptSession: ObservableObject {
     /// other commands, picking and drawing are suspended, so nothing else
     /// touches the document.
     /// `command` names it in the diagnostics log.
-    private func runInBackground(_ label: String, command: String, done: String? = nil,
-                                 _ work: @escaping (OpaquePointer) -> CruthStatus,
-                                 then: (() -> Void)? = nil) {
+    /// `dirties` is false for commands that leave the autosaved mesh as it was.
+    func runInBackground(_ label: String, command: String, done: String? = nil, dirties: Bool = true,
+                         _ work: @escaping (OpaquePointer) -> CruthStatus,
+                         then: (() -> Void)? = nil) {
         guard let document, !isBusy else { return }
         if inStroke { endStroke() }
         isBusy = true
@@ -903,7 +939,7 @@ final class SculptSession: ObservableObject {
                 if status == CRUTH_OK {
                     self.message = done
                     self.refresh()
-                    self.markDirty()
+                    if dirties { self.markDirty() }
                     Log.commands.info("\(command) ended in \(Self.elapsed(since: start)): " +
                                       "\(self.vertexCount) vertices, \(self.triangleCount) triangles")
                     then?()
@@ -975,7 +1011,7 @@ final class SculptSession: ObservableObject {
         return ((a + b) / 2, simd_length(b - a) / 2)
     }
 
-    private func refresh() {
+    func refresh() {
         guard let document else { return }
         canUndo = cruth_can_undo(document)
         canRedo = cruth_can_redo(document)
@@ -983,10 +1019,11 @@ final class SculptSession: ObservableObject {
         triangleCount = cruth_document_triangle_count(document)
         level = Int(cruth_document_level(document))
         levelCount = Int(cruth_document_level_count(document))
+        refreshUV()
     }
 
     /// Shows a failed C API call in the status bar and logs it; `what` names the call for the log.
-    private func report(_ status: CruthStatus, _ what: String) {
+    func report(_ status: CruthStatus, _ what: String) {
         let detail = String(cString: cruth_last_error())
         let summary = String(cString: cruth_status_string(status))
         Log.commands.error("\(what) failed: \(summary): \(detail)")
@@ -1043,7 +1080,7 @@ final class SculptSession: ObservableObject {
     private var lastSaveStart = Date.distantPast
     private var autosaveTimer: DispatchWorkItem?
 
-    private func markDirty() {
+    func markDirty() {
         dirty = true
         if dirtySince == nil { dirtySince = Date() }
         scheduleAutosave()

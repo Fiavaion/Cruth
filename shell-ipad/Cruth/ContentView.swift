@@ -159,7 +159,7 @@ struct ContentView: View {
                 ForEach(WorkMode.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
-            .frame(width: 240)
+            .frame(width: 300)
             .disabled(session.isBusy)
             .accessibilityIdentifier("modePicker")
 
@@ -171,10 +171,14 @@ struct ContentView: View {
             // Everything here edits or reads the document, which a background
             // command owns while busy.
             Group {
-                topologyMenu
-                levelStepper
-                Button { showPrintCheck = true } label: { Label("Print Check", systemImage: "printer") }
-                    .accessibilityIdentifier("printCheckButton")
+                // UV mode stays on level 0 (seams and UVs live there): no level or topology changes meanwhile.
+                Group {
+                    topologyMenu
+                    levelStepper
+                    Button { showPrintCheck = true } label: { Label("Print Check", systemImage: "printer") }
+                        .accessibilityIdentifier("printCheckButton")
+                }
+                .disabled(session.mode == .uv)
                 Menu {
                     Button("Clear Mask") { session.clearMask() }
                     Button("Invert Mask") { session.invertMask() }
@@ -208,6 +212,7 @@ struct ContentView: View {
         case .sculpt: BrushSettingsPanel(session: session)
         case .guides: GuidesPanel(session: session)
         case .retopo: RetopoPanel(session: session)
+        case .uv: UVPanel(session: session) { folder in exportFile = MeshFile(folder: folder) }
         }
     }
 
@@ -292,6 +297,7 @@ struct ContentView: View {
             Text("L\(session.level)/\(session.levelCount - 1)")
                 .font(.caption.monospacedDigit())
                 .frame(minWidth: 36)
+                .accessibilityIdentifier("levelLabel")
             Button { session.stepLevel(by: 1) } label: { Image(systemName: "plus") }
                 .disabled(session.level >= session.levelCount - 1)
         }

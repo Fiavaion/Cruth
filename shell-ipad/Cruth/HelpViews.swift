@@ -46,6 +46,18 @@ struct GesturesView: View {
                     Text("Slide Loop and Insert Loop edit the cage from an edge. Undo steps the cage. Apply replaces " +
                          "the sculpt with the cage (keeping its detail if Keep Sculpt Detail is on); Cancel discards it.")
                 }
+                Section("UV") {
+                    Text("UV mode shows the base level, the low-poly game mesh, with its edges drawn, and returns to " +
+                         "your level when you leave. Turn on Draw with Finger, then draw along edges to paint seams " +
+                         "(magenta) or tap an edge to mark it; Erase removes them the same way. Undo steps back " +
+                         "through seam edits; earlier steps on another level wait until you leave UV mode.")
+                    Text("Unwrap cuts the mesh along the seams into charts on one texture tile; the thumbnail shows " +
+                         "the layout and opens it large. Checker shows the UVs on the model.")
+                    Text("Bake captures the most detailed level as normal, height and AO maps. A model with one " +
+                         "level has nothing to capture: use Quad Remesh or Retopo with Keep Sculpt Detail first. " +
+                         "Baked shows the maps on the low-poly, Plain shows it without them, and Export saves the " +
+                         "mesh and maps.")
+                }
                 Section("View") {
                     Text("The View menu frames the model, turns to Front, Back, Left, Right, Top or Bottom, and " +
                          "switches between Perspective and Orthographic.")

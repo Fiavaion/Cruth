@@ -15,7 +15,8 @@ import UIKit
 /// - Hover (M2+ iPads, or a pointer) shows the brush footprint before contact.
 ///
 /// In Retopo mode, Quad Pen and Insert Loop take taps, Slide Loop takes a drag
-/// and the other tools take strokes.
+/// and the other tools take strokes. In UV mode a stroke paints or erases seams
+/// along the edges under it and a tap marks or erases the nearest edge.
 ///
 /// With "finger sculpting" on, a single finger or a pointer click that lands on
 /// the model sculpts; one that lands on the background still orbits. Pointer
@@ -56,6 +57,13 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
     private var pathPoints: [SIMD3<Float>] = []
     private var drawnOverlay: OverlayKey?
 
+    // UV mode: seams draw bold over the model, and a touch that never leaves the
+    // tap slop is a seam tap rather than a stroke.
+    private let seamLayer = CAShapeLayer()
+    private let hiddenSeamLayer = CAShapeLayer()
+    private static let seamColor = UIColor(red: 1, green: 0.18, blue: 0.62, alpha: 1)
+    private var seamTouch: (start: CGPoint, moved: Bool)?
+
     // Retopology tools that take taps or drags rather than strokes: the tool and
     // where the touch landed, whether it has moved too far to be a tap, and the
     // loop slide it started (axis, and the camera-facing plane it drags on).
@@ -88,8 +96,10 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
 
         for (overlay, color, width, hidden) in [(hiddenGuideLayer, UIColor.systemOrange, 2.0, true),
                                                 (hiddenRetopoLayer, UIColor.systemTeal, 1.0, true),
+                                                (hiddenSeamLayer, Self.seamColor, 2.0, true),
                                                 (guideLayer, UIColor.systemOrange, 3.0, false),
                                                 (retopoLayer, UIColor.systemTeal, 1.5, false),
+                                                (seamLayer, Self.seamColor, 3.5, false),
                                                 (pathLayer, UIColor.systemYellow, 2.0, false)] {
             overlay.fillColor = UIColor.clear.cgColor
             overlay.strokeColor = color.withAlphaComponent(hidden ? 0.55 : 0.9).cgColor
@@ -259,6 +269,11 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         for i in stride(from: 0, to: edges.count - 1, by: 2) {
             polyline([edges[i], edges[i + 1]], shown: cage, hidden: hiddenCage)
         }
+        let seams = UIBezierPath(), hiddenSeams = UIBezierPath()
+        let seamEdges = session.mode == .uv ? session.seamSegments : []
+        for i in stride(from: 0, to: seamEdges.count - 1, by: 2) {
+            polyline([seamEdges[i], seamEdges[i + 1]], shown: seams, hidden: hiddenSeams)
+        }
         let pen = UIBezierPath(), hiddenPen = UIBezierPath()
         for p in session.quadPenPending {
             guard let q = camera.project(p, viewSize: size) else { continue }
@@ -273,6 +288,8 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         hiddenGuideLayer.path = hiddenGuides.cgPath
         retopoLayer.path = cage.cgPath
         hiddenRetopoLayer.path = hiddenCage.cgPath
+        seamLayer.path = seams.cgPath
+        hiddenSeamLayer.path = hiddenSeams.cgPath
         CATransaction.commit()
         refreshLivePath()
     }
@@ -288,6 +305,7 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         var guides: [[SIMD3<Float>]]
         var cage: [SIMD3<Float>]
         var pen: [SIMD3<Float>]
+        var seams: [SIMD3<Float>]
     }
 
     private func overlayKey(camera: OrbitCamera) -> OverlayKey {
@@ -295,7 +313,8 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         return OverlayKey(camera: camera, size: bounds.size, generation: session.documentGeneration,
                           geometry: document.map { cruth_document_geometry_revision($0) } ?? 0,
                           topology: document.map { cruth_document_topology_revision($0) } ?? 0,
-                          guides: session.guideStrokes, cage: session.retopoEdges, pen: session.quadPenPending)
+                          guides: session.guideStrokes, cage: session.retopoEdges, pen: session.quadPenPending,
+                          seams: session.mode == .uv ? session.seamSegments : [])
     }
 
     /// Fraction of a point's depth by which the model may lie in front of it
@@ -474,6 +493,7 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         touchTravelled = false
         slide = nil
         sculptTouch = session.mode == .sculpt
+        seamTouch = session.mode == .uv ? (touch.location(in: self), false) : nil
         // A finger may turn out to be half of a two-finger tap: hold its samples back.
         if sculptTouch { if touch.type == .direct { heldSamples = [] } else { session.beginStroke() } }
         if touchTool != nil {
@@ -487,12 +507,14 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesMoved(touches, with: event)
         guard let touch = strokeTouch, touches.contains(touch) else { return }
+        trackSeamTouch(touch)
         if touchTool != nil { trackToolTouch(touch) } else { addSamples(for: touch, event: event) }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
         guard let touch = strokeTouch, touches.contains(touch) else { return }
+        trackSeamTouch(touch)
         if touchTool != nil { trackToolTouch(touch) } else { addSamples(for: touch, event: event) }
         finishStroke(commit: true)
     }
@@ -529,12 +551,17 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
             touchTool = nil
             touchOrigin = nil
             slide = nil
+        } else if let seam = seamTouch {
+            let points = pathPoints
+            pathPoints.removeAll()
+            if commit { session.seamPath(points, isTap: !seam.moved) }
         } else {
             // Guide or retopology stroke: hand the surface path to the session.
             let points = pathPoints
             pathPoints.removeAll()
             if commit { session.completePath(points, viewDirection: renderer?.camera.forward ?? SIMD3(0, 0, -1)) }
         }
+        seamTouch = nil
         strokeTouch = nil
         sculptTouch = false
         grabPlane = nil
@@ -547,6 +574,13 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         guard let renderer else { return nil }
         let ray = renderer.camera.ray(through: point, viewSize: bounds.size)
         return session.raycast(origin: ray.origin, direction: ray.direction)?.position
+    }
+
+    /// A seam touch that moves past the tap slop is a stroke from then on.
+    private func trackSeamTouch(_ touch: UITouch) {
+        guard let seam = seamTouch, !seam.moved else { return }
+        let location = touch.location(in: self)
+        if hypot(location.x - seam.start.x, location.y - seam.start.y) > Self.tapSlop { seamTouch?.moved = true }
     }
 
     /// Tap and drag tools: a touch that moves past the tap slop stops being a

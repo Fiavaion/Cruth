@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MIT
+import CoreGraphics
+import Foundation
+import simd
+
+/// What UV mode draws on the base mesh: the plain low-poly, a UV checker, or
+/// the low-poly with the baked maps.
+enum UVSurface: String, CaseIterable, Identifiable {
+    case plain, checker, baked
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+}
+
+/// Which UVs the document holds. The uv revision also moves on seam edits,
+/// level changes and undo, none of which change the UVs themselves, so the
+/// layout picture, the renderer's corner buffer and the bake follow this instead
+/// (re-read only when the revision moves).
+struct UVIdentity: Equatable {
+    var generation: Int
+    var corners: Int
+    var charts: UInt64
+    var utilisation: Float
+    var stretch: Float
+    var density: Float
+}
+
+/// The UV layout view's pictures, drawn off the main thread once per set of UVs.
+struct UVLayout {
+    let identity: UVIdentity
+    let thumbnail: CGImage
+    let image: CGImage
+    let segments: Int
+}
+
+/// Carries a result out of a background command.
+private final class Box<T> {
+    var value: T
+    init(_ value: T) { self.value = value }
+}
+
+/// UV mode (PRD U-01..U-04, K-01, K-02): seams, unwrap and bake on the base level.
+///
+/// Seams, UVs and picking positions belong to level 0, so UV mode shows level 0
+/// and puts the user's level back on leaving. A level change is a document undo
+/// step, so the switch is kept out of the way of seam undo: undo in UV mode only
+/// steps back while the document stays on level 0, and leaving with nothing
+/// recorded undoes the switch instead of adding another level change.
+extension SculptSession {
+    // MARK: Entering and leaving
+
+    func enterUVMode() {
+        guard let document else { return }
+        uvEntryLevel = level
+        uvStepsSinceEntry = 0
+        if level != 0 {
+            let status = cruth_document_set_level(document, 0)
+            if status != CRUTH_OK {
+                report(status, "Show level 0")
+                uvEntryLevel = 0
+            }
+        }
+        refresh()
+        if uvSurface == .baked, bake == nil { uvSurface = .plain }
+        if uvSurface == .checker, uvIdentity == nil { uvSurface = .plain }
+        Log.input.info("UV mode from level \(uvEntryLevel)")
+    }
+
+    func leaveUVMode() {
+        guard let document else { return }
+        let target = uvEntryLevel
+        uvEntryLevel = 0
+        defer { uvStepsSinceEntry = 0 }
+        guard target > 0, level == 0, target < levelCount else { return }
+        // Nothing recorded since the switch: undoing it leaves the history as it
+        // was before UV mode (the switch stays as a redo step).
+        if uvStepsSinceEntry == 0, cruth_undo(document), cruth_document_level(document) == Int32(target) {
+            refresh()
+            return
+        }
+        let status = cruth_document_set_level(document, Int32(target))
+        if status != CRUTH_OK { report(status, "Restore level \(target)") }
+        refresh()
+    }
+
+    /// Undo and redo in UV mode: a step that would leave level 0 (the switch into
+    /// UV mode, or an older level change) is put straight back.
+    func uvUndo(redo: Bool) {
+        guard let document else { return }
+        let refusal = "Earlier steps are on another level: leave UV mode to \(redo ? "redo" : "undo") them."
+        if !redo, uvEntryLevel > 0, uvStepsSinceEntry == 0 {
+            flash(refusal)
+            return
+        }
+        let geometry = cruth_document_geometry_revision(document)
+        guard redo ? cruth_redo(document) : cruth_undo(document) else { return }
+        if cruth_document_level(document) != 0 {
+            _ = redo ? cruth_undo(document) : cruth_redo(document)
+            refresh()
+            flash(refusal)
+            return
+        }
+        uvStepsSinceEntry += redo ? 1 : -1
+        Log.input.info(redo ? "Redo" : "Undo")
+        refresh()
+        if cruth_document_geometry_revision(document) != geometry { markDirty() }
+    }
+
+    // MARK: Seams
+
+    /// A finished stroke on the model in UV mode: a tap marks or erases the
+    /// nearest edge, a drag paints or erases along the edges under it.
+    func seamPath(_ points: [SIMD3<Float>], isTap: Bool) {
+        guard let document, !isBusy, let first = points.first else { return }
+        var edit = CruthSeamEdit()
+        let status: CruthStatus
+        if isTap {
+            status = cruth_seam_tap(document, CruthVec3(x: first.x, y: first.y, z: first.z), seamErase, &edit)
+        } else {
+            let stroke = points.map { CruthVec3(x: $0.x, y: $0.y, z: $0.z) }
+            status = stroke.withUnsafeBufferPointer {
+                cruth_seam_paint(document, $0.baseAddress, UInt32($0.count), seamErase, &edit)
+            }
+        }
+        guard status == CRUTH_OK else {
+            report(status, isTap ? "Seam tap" : "Seam stroke")
+            return
+        }
+        if edit.edges_changed > 0 { uvStepsSinceEntry += 1 }
+        Log.input.info("Seam \(isTap ? "tap" : "stroke") \(seamErase ? "erased" : "added") \(edit.edges_changed) edges, " +
+                       "\(edit.segments_skipped) gaps")
+        refresh()
+        if edit.segments_skipped > 0 {
+            let gaps = edit.segments_skipped == 1 ? "1 gap" : "\(edit.segments_skipped) gaps"
+            flash("Part of the stroke found no edge path (\(gaps) skipped). Draw closer along the edges.")
+        } else if edit.edges_changed == 0 {
+            flash(seamErase ? "No seam there to erase" : "Those edges are already seams")
+        }
+    }
+
+    func clearSeams() {
+        guard let document, !isBusy, seamCount > 0 else { return }
+        let status = cruth_seam_clear(document)
+        guard status == CRUTH_OK else { return report(status, "Clear seams") }
+        uvStepsSinceEntry += 1
+        Log.input.info("Clear seams")
+        refresh()
+    }
+
+    // MARK: Unwrap
+
+    /// Unwraps level 0 into one tile, along the painted seams.
+    func unwrap() {
+        guard document != nil, !isBusy else { return }
+        runInBackground("Unwrapping…", command: "Unwrap, \(seamCount) seams", dirties: false) { doc in
+            var options = cruth_unwrap_options_default()
+            options.tiles = 1
+            return cruth_document_unwrap(doc, &options, nil)
+        } then: {
+            self.uvStepsSinceEntry += 1
+            if let stats = self.unwrapStats { self.flash("Unwrapped into \(stats.charts) charts") }
+        }
+    }
+
+    // MARK: Bake
+
+    var bakeMapBits: UInt32 {
+        (bakeNormal ? UInt32(CRUTH_BAKE_MAP_NORMAL) : 0) | (bakeHeight ? UInt32(CRUTH_BAKE_MAP_HEIGHT) : 0)
+            | (bakeAO ? UInt32(CRUTH_BAKE_MAP_AO) : 0)
+    }
+
+    /// Bakes the most detailed level onto level 0. The old bake goes first, so
+    /// nothing can draw or export it while the new one is made.
+    func bakeMaps() {
+        guard document != nil, !isBusy else { return }
+        guard uvIdentity != nil else { return flash("Unwrap first: the bake needs UVs.") }
+        let maps = bakeMapBits
+        guard maps != 0 else { return flash("Pick at least one map to bake.") }
+        dropBake()
+        let size = Int32(bakeSize)
+        let result = Box<OpaquePointer?>(nil)
+        runInBackground("Baking \(size) px maps…", command: "Bake \(size) px, maps \(maps)", dirties: false) { doc in
+            var options = cruth_bake_options_default()
+            options.texture_size = size
+            options.maps = maps
+            var handle: OpaquePointer?
+            let status = cruth_document_bake(doc, &options, &handle)
+            result.value = handle
+            return status
+        } then: {
+            guard let handle = result.value else { return }
+            self.bake = handle
+            self.bakeIdentity = self.uvIdentity
+            let report = cruth_bake_report(handle)
+            self.bakeReport = report
+            self.bakeSerial += 1
+            Log.commands.info("Bake: \(report.texels) texels, \(report.misses) misses, self bake \(report.self_bake), " +
+                              "stale \(report.uv_stale)")
+            self.flash(report.self_bake ? "Baked, but there was no detail to capture" : "Baked \(report.texture_size) px maps")
+        }
+    }
+
+    /// Frees the bake (main thread, never while a command runs).
+    func dropBake() {
+        if let bake { cruth_bake_destroy(bake) }
+        bake = nil
+        bakeIdentity = nil
+        bakeReport = nil
+        bakeSerial += 1
+        if uvSurface == .baked { uvSurface = .plain }
+    }
+
+    /// Writes the bake (mesh as baked and its maps) into a new folder off the main
+    /// thread and hands the folder on, for the same exporter as Export Game Asset.
+    func exportBakedAsset(completion: @escaping (URL) -> Void) {
+        guard let bake, !isBusy else { return }
+        let size = bakeReport?.texture_size ?? 0
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Cruth Baked Asset \(size)px")
+        try? FileManager.default.removeItem(at: folder)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            message = error.localizedDescription
+            return
+        }
+        let path = folder.path(percentEncoded: false)
+        let files = Box<UInt64>(0)
+        runInBackground("Writing baked asset…", command: "Export baked asset", dirties: false) { _ in
+            var count: UInt64 = 0
+            let status = cruth_bake_export(bake, path, "cruth", &count)
+            files.value = count
+            return status
+        } then: {
+            self.message = "Wrote \(files.value) files"
+            completion(folder)
+        }
+    }
+
+    // MARK: State
+
+    /// Re-reads seams, UVs and their stats when the uv revision moved; called by refresh().
+    func refreshUV() {
+        guard let document else { return }
+        let revision = cruth_document_uv_revision(document)
+        if let seen = uvRevisionSeen, seen.generation == documentGeneration, seen.revision == revision { return }
+        uvRevisionSeen = (documentGeneration, revision)
+
+        seamCount = cruth_seam_count(document)
+        let count = cruth_seam_copy_segments(document, nil, 0)
+        var floats = [Float](repeating: 0, count: count * 6)
+        floats.withUnsafeMutableBufferPointer { _ = cruth_seam_copy_segments(document, $0.baseAddress, $0.count) }
+        seamSegments = stride(from: 0, to: floats.count, by: 3).map { SIMD3(floats[$0], floats[$0 + 1], floats[$0 + 2]) }
+        uvStale = cruth_document_uv_stale(document)
+
+        var identity: UVIdentity?
+        if cruth_document_has_uv(document) {
+            let stats = cruth_document_unwrap_stats(document)
+            unwrapStats = stats
+            identity = UVIdentity(generation: documentGeneration, corners: cruth_uv_corner_count(document),
+                                  charts: stats.charts, utilisation: stats.utilisation, stretch: stats.max_stretch,
+                                  density: stats.texels_per_unit)
+        } else {
+            unwrapStats = nil
+        }
+        if identity != uvIdentity {
+            uvIdentity = identity
+            rebuildLayout()
+            if uvSurface == .checker, identity == nil { uvSurface = .plain }
+        }
+        // The bake belongs to the UVs it was made with.
+        if bake != nil, bakeIdentity != identity { dropBake() }
+    }
+
+    /// Forgets everything UV mode knew about the old document.
+    func resetUVStage() {
+        dropBake()
+        uvRevisionSeen = nil
+        uvIdentity = nil
+        uvLayout = nil
+        uvLayoutSerial += 1
+        unwrapStats = nil
+        seamCount = 0
+        seamSegments = []
+        uvStale = false
+        uvSurface = .plain
+        uvEntryLevel = 0
+        uvStepsSinceEntry = 0
+    }
+
+    /// Copies the layout edges here (the document's thread) and draws them on a
+    /// background queue, so a dense layout never holds up the UI.
+    private func rebuildLayout() {
+        uvLayoutSerial += 1
+        let serial = uvLayoutSerial
+        guard let document, let identity = uvIdentity else {
+            uvLayout = nil
+            return
+        }
+        let count = cruth_uv_edge_count(document)
+        var edges = [Float](repeating: 0, count: count * Int(CRUTH_UV_EDGE_FLOATS))
+        let status = edges.withUnsafeMutableBufferPointer { cruth_uv_copy_edges(document, $0.baseAddress, $0.count) }
+        guard status == CRUTH_OK else {
+            uvLayout = nil
+            return report(status, "UV layout")
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let thumbnail = Self.drawLayout(edges, side: 384, interior: 0.6, border: 1.6),
+                  let image = Self.drawLayout(edges, side: 1536, interior: 1, border: 3) else { return }
+            DispatchQueue.main.async {
+                guard self.uvLayoutSerial == serial else { return }
+                self.uvLayout = UVLayout(identity: identity, thumbnail: thumbnail, image: image, segments: count)
+            }
+        }
+    }
+
+    /// The 0..1 tile as a square picture, v = 1 at the top: interior edges thin
+    /// and muted, chart borders bold and bright.
+    private static func drawLayout(_ edges: [Float], side: Int, interior: CGFloat, border: CGFloat) -> CGImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        let size = CGFloat(side)
+        let inset = size * 0.02
+        let scale = size - 2 * inset
+        context.setFillColor(CGColor(srgbRed: 0.09, green: 0.1, blue: 0.12, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: size, height: size))
+        context.setStrokeColor(CGColor(srgbRed: 0.45, green: 0.47, blue: 0.52, alpha: 1))
+        context.setLineWidth(max(1, border / 2))
+        context.stroke(CGRect(x: inset, y: inset, width: scale, height: scale))
+
+        // CoreGraphics is y-up, so v maps straight onto y and v = 1 lands at the top.
+        let inner = CGMutablePath(), outer = CGMutablePath()
+        let stride = Int(CRUTH_UV_EDGE_FLOATS)
+        for i in Swift.stride(from: 0, to: edges.count - stride + 1, by: stride) {
+            let path = edges[i + 4] > 0.5 ? outer : inner
+            path.move(to: CGPoint(x: inset + CGFloat(edges[i]) * scale, y: inset + CGFloat(edges[i + 1]) * scale))
+            path.addLine(to: CGPoint(x: inset + CGFloat(edges[i + 2]) * scale, y: inset + CGFloat(edges[i + 3]) * scale))
+        }
+        context.setLineCap(.round)
+        context.addPath(inner)
+        context.setStrokeColor(CGColor(srgbRed: 0.42, green: 0.62, blue: 0.85, alpha: 0.7))
+        context.setLineWidth(interior)
+        context.strokePath()
+        context.addPath(outer)
+        context.setStrokeColor(CGColor(srgbRed: 1, green: 0.85, blue: 0.3, alpha: 1))
+        context.setLineWidth(border)
+        context.strokePath()
+        return context.makeImage()
+    }
+}

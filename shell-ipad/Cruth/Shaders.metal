@@ -101,3 +101,85 @@ vertex WireOut wire_vertex(uint vid [[vertex_id]],
 fragment float4 wire_fragment(WireOut in [[stage_in]], constant float4& color [[buffer(0)]]) {
     return color;
 }
+
+// UV mode -------------------------------------------------------------------
+
+// Corner layout written by cruth_uv_copy_corners (CRUTH_UV_CORNER_FLOATS), drawn
+// without an index buffer: position xyz, normal xyz, uv, MikkTSpace tangent xyz,
+// tangent sign, chart id.
+constant uint kFloatsPerCorner = 13;
+
+struct CornerOut {
+    float4 position [[position]];
+    float3 viewNormal;
+    float3 viewTangent;
+    float2 uv;
+    float tangentSign [[flat]];
+    float chart [[flat]];
+};
+
+// The view matrix is a rotation plus a translation, so normals and tangents
+// rotate by it and cross products between them stay right-handed.
+vertex CornerOut uv_vertex(uint vid [[vertex_id]],
+                           const device float* corners [[buffer(0)]],
+                           constant Uniforms& u [[buffer(1)]]) {
+    const device float* c = corners + vid * kFloatsPerCorner;
+    CornerOut out;
+    out.position = u.viewProjection * float4(c[0], c[1], c[2], 1.0);
+    out.viewNormal = (u.view * float4(c[3], c[4], c[5], 0.0)).xyz;
+    out.uv = float2(c[6], c[7]);
+    out.viewTangent = (u.view * float4(c[8], c[9], c[10], 0.0)).xyz;
+    out.tangentSign = c[11];
+    out.chart = c[12];
+    return out;
+}
+
+// A steady, well-spread colour per chart (golden-ratio hue steps).
+static float3 chart_tint(float chart) {
+    float hue = fract(chart * 0.618034 + 0.13);
+    return 0.5 + 0.5 * cos(6.283185 * (hue + float3(0.0, 0.333, 0.667)));
+}
+
+// UV checker: 16 x 16 squares per tile, lightly tinted per chart so chart
+// borders read, lit by the key light so the form still shows.
+fragment float4 checker_fragment(CornerOut in [[stage_in]], bool frontFacing [[front_facing]]) {
+    float2 cell = floor(in.uv * 16.0);
+    float odd = fract((cell.x + cell.y) * 0.5) * 2.0;  // 0 or 1, also for negative cells
+    float3 base = mix(float3(0.88), float3(0.26), odd);
+    base *= mix(float3(1.0), chart_tint(in.chart), 0.4);
+    float3 n = normalize(in.viewNormal);
+    if (!frontFacing) n = -n;
+    const float3 key = normalize(float3(0.45, 0.65, 0.6));
+    float light = 0.4 + 0.6 * max(dot(n, key), 0.0);
+    return float4(base * light, 1.0);
+}
+
+struct BakedFlags {
+    uint hasNormal;
+    uint hasAO;
+};
+
+// Baked preview: the low-poly with its tangent-space normal map (OpenGL +Y,
+// MikkTSpace) and AO, under the Lit mode clay rig. As MikkTSpace asks, the
+// frame is built per pixel from the interpolated, unnormalised normal and
+// tangent: bitangent = sign * cross(normal, tangent).
+fragment float4 baked_fragment(CornerOut in [[stage_in]], bool frontFacing [[front_facing]],
+                               texture2d<float> normalMap [[texture(0)]],
+                               texture2d<float> aoMap [[texture(1)]],
+                               sampler maps [[sampler(0)]],
+                               constant BakedFlags& flags [[buffer(0)]]) {
+    // One tile; texture rows run top-down with v = 1 at the top.
+    float2 st = float2(in.uv.x, 1.0 - in.uv.y);
+    float3 vn = in.viewNormal;
+    float3 n = normalize(vn);
+    if (flags.hasNormal != 0) {
+        float3 vt = in.viewTangent;
+        float3 vb = (in.tangentSign < 0.0 ? -1.0 : 1.0) * cross(vn, vt);
+        float3 t = normalMap.sample(maps, st).rgb * 2.0 - 1.0;
+        n = normalize(t.x * vt + t.y * vb + t.z * vn);
+    }
+    if (!frontFacing) n = -n;
+    float3 color = clay(n);
+    if (flags.hasAO != 0) color *= aoMap.sample(maps, st).r;
+    return float4(color, 1.0);
+}
