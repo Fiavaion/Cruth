@@ -143,9 +143,23 @@ std::vector<Chart> grow_charts(const Mesh& mesh, const UnwrapOptions& o) {
         return a == f ? b : a;
     };
     auto group = [&](Index f) { return o.face_groups.size() == F ? o.face_groups[f] : 0; };
+    std::vector<Index> chart_of(F, kInvalidIndex);
+    // A chart may reach round the end of an open seam; it must not then take
+    // the face across it, or the seam would not cut the layout.
+    auto across_seam_in = [&](Index f, Index c) {
+        if (seam.empty()) return false;
+        auto fv = mesh.face(f);
+        for (std::size_t i = 0; i < fv.size(); ++i) {
+            const std::uint64_t key = edge_key(fv[i], fv[(i + 1) % fv.size()]);
+            if (!seam.count(key)) continue;
+            const auto& [a, b] = edge_faces.at(key);
+            if (b >= kInvalidIndex - 1) continue;
+            if (chart_of[a == f ? b : a] == c) return true;
+        }
+        return false;
+    };
 
     const float cos_limit = std::cos(o.max_chart_angle_degrees * std::numbers::pi_v<float> / 180.0f);
-    std::vector<Index> chart_of(F, kInvalidIndex);
     std::vector<Chart> charts;
     using Item = std::pair<float, Index>;
     std::priority_queue<Item, std::vector<Item>, std::greater<>> frontier;
@@ -161,7 +175,10 @@ std::vector<Chart> grow_charts(const Mesh& mesh, const UnwrapOptions& o) {
             const Index f = frontier.top().second;
             frontier.pop();
             if (chart_of[f] != kInvalidIndex) continue;
-            if (f != seed && (group(f) != group(seed) || dot(normal[f], seed_n) < cos_limit)) continue;
+            if (f != seed &&
+                (group(f) != group(seed) || dot(normal[f], seed_n) < cos_limit || across_seam_in(f, c))) {
+                continue;
+            }
             chart_of[f] = c;
             chart.faces.push_back(f);
             sum += normal[f] * mesh.face_area(f);
