@@ -12,6 +12,7 @@ add_library(cruth_core STATIC
   src/multires.cpp
   src/primitives.cpp
   src/print_check.cpp
+  src/project.cpp
   src/quad_remesh.cpp
   src/raycast.cpp
   src/reproject.cpp

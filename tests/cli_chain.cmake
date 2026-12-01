@@ -43,6 +43,32 @@ if(NOT rc EQUAL 0 OR NOT out MATCHES "unwrap: 1536 base faces" OR out MATCHES "s
    OR NOT EXISTS ${WORK}/uvsphere.obj OR NOT EXISTS ${WORK}/uvsphere_normal.png)
   message(FATAL_ERROR "UV stage script (${rc})")
 endif()
+# Project files: a multires sculpt with a mask, seams, an unwrap, a guide and a cage is
+# saved, reported by info, loaded and saved again, which must reproduce the file exactly.
+file(REMOVE ${WORK}/session.cruth ${WORK}/resaved.cruth)
+execute_process(COMMAND ${CLI} sculpt ${WORK}/base.obj ${PROJECT_SCRIPT} ${WORK}/session_level.obj
+  WORKING_DIRECTORY ${WORK} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+message(STATUS "${out}${err}")
+if(NOT rc EQUAL 0 OR NOT EXISTS ${WORK}/session.cruth)
+  message(FATAL_ERROR "project script (${rc})")
+endif()
+set(project_info "project: 3 levels, at level 1, base locked.*level 2: 24578 vertices, 24576 faces.*\
+mask: [1-9][0-9]* masked.*seams: 64 edges; UVs: [0-9]+ charts.*guides: 1 strokes, 3 points.*\
+cage: 4 vertices, 1 quads, 0 other faces, 3 pending taps, mirror x on")
+execute_process(COMMAND ${CLI} info ${WORK}/session.cruth RESULT_VARIABLE rc OUTPUT_VARIABLE saved_info)
+if(NOT rc EQUAL 0 OR NOT saved_info MATCHES "${project_info}")
+  message(FATAL_ERROR "info on the saved project (${rc}): ${saved_info}")
+endif()
+run(${CLI} sculpt ${WORK}/session.cruth ${PROJECT_RELOAD_SCRIPT} ${WORK}/resaved.cruth)
+execute_process(COMMAND ${CLI} info ${WORK}/resaved.cruth OUTPUT_VARIABLE resaved_info)
+if(NOT resaved_info STREQUAL saved_info)
+  message(FATAL_ERROR "the reloaded project reports different counts:\n${resaved_info}")
+endif()
+execute_process(COMMAND ${CMAKE_COMMAND} -E compare_files ${WORK}/session.cruth ${WORK}/resaved.cruth RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "loading and saving the project again did not reproduce it bit for bit")
+endif()
+run(${CLI} check ${WORK}/session.cruth)
 if(PYTHON)
   file(GLOB maps ${WORK}/head_* ${WORK}/uvsphere_*.png ${WORK}/uvsphere_*.exr)
   run(${PYTHON} ${CHECKER} ${maps})

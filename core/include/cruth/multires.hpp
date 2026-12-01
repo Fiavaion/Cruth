@@ -39,6 +39,10 @@ public:
     void truncate(int k);
     // Replaces level k's positions and propagates the change to the other levels.
     void set_positions(int k, const std::vector<Vec3>& positions);
+    // Replaces level k's positions as they are, without propagating: for a
+    // stack read back from a project file, where every level was saved.
+    // Ignored when k or the count does not match.
+    void restore_positions(int k, std::vector<Vec3> positions);
 
 private:
     std::vector<Mesh> levels_;

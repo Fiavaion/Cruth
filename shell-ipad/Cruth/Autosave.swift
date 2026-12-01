@@ -21,16 +21,29 @@ struct AutosaveError: Error, CustomStringConvertible {
     let description: String
 }
 
-/// The autosave file: the current multires level's mesh as binary PLY (float32
-/// positions, so lossless), written through cruth_document_save. It lives in
-/// Application Support/Autosave, which is excluded from iCloud backup.
+/// What a restore brings back: the document, and the project it came from
+/// (guides and a retopology cage), or nil for an autosave from an older build.
+struct RestoredSession {
+    let document: OpaquePointer
+    /// A CruthProject the caller destroys; nil for a legacy PLY autosave.
+    let project: OpaquePointer?
+}
+
+/// The autosave file: a Cruth project (.cruth; every multires level, the
+/// current level, mask, seams and UVs, guides and a retopology cage), written
+/// through cruth_project_save. It lives in Application Support/Autosave, which
+/// is excluded from iCloud backup. Builds before project files saved the current
+/// level only as binary PLY; such a file still restores, and the first project
+/// autosave replaces it.
 ///
 /// Debug builds honour `-cruthAutosavePath <dir>` so UI tests can isolate
 /// themselves and seed broken files, and `-cruthAutosaveDelay` (below).
 struct AutosaveStore {
     let directory: URL
 
-    var file: URL { directory.appendingPathComponent("autosave.ply") }
+    var file: URL { directory.appendingPathComponent("autosave.cruth") }
+    /// The autosave of builds before project files.
+    var legacyFile: URL { directory.appendingPathComponent("autosave.ply") }
     /// Written before a restore loads and removed by `confirmRestore` once the
     /// restored mesh has been drawn for a while, the app leaves the foreground
     /// after drawing it (or before drawing anything), or a newer autosave is
@@ -38,7 +51,9 @@ struct AutosaveStore {
     /// last restore never got that far (the app was killed or crashed loading or
     /// drawing it), so that autosave is set aside rather than retried forever.
     var restoreMarker: URL { directory.appendingPathComponent("restoring") }
-    private static let tempPrefix = "autosave-"
+    /// Temp files of an older build's saves, and of the core's atomic save
+    /// ("autosave.cruth.tmp-…"), left behind when a save was cut short.
+    private static let tempPrefixes = ["autosave-", "autosave.cruth.tmp-"]
     private static let brokenPrefix = "broken-"
     private static let brokenKept = 3
 
@@ -88,72 +103,76 @@ struct AutosaveStore {
             Log.autosave.error("Cannot prepare \(directory.path): \(error.localizedDescription)")
         }
         let names = (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
-        for name in names where name.hasPrefix(Self.tempPrefix) {
+        for name in names where Self.tempPrefixes.contains(where: { name.hasPrefix($0) }) {
             try? fm.removeItem(at: directory.appendingPathComponent(name))
             Log.autosave.info("Removed unfinished save \(name)")
         }
     }
 
-    var exists: Bool { FileManager.default.fileExists(atPath: file.path) }
+    var exists: Bool {
+        FileManager.default.fileExists(atPath: file.path) || FileManager.default.fileExists(atPath: legacyFile.path)
+    }
 
-    /// Writes a snapshot (cruth_document_snapshot) to a temp file beside the
-    /// autosave, then swaps it in, so a crash mid-write leaves the previous
-    /// autosave intact. Returns the size in bytes. The snapshot is independent of
-    /// the document, so this runs off the main thread while editing goes on.
-    func write(_ snapshot: OpaquePointer) throws -> Int {
+    /// Writes a capture (cruth_project_capture). The core writes a temp file
+    /// beside the autosave and renames it over it, so a crash mid-write leaves
+    /// the previous autosave intact. Returns the size in bytes. The capture is
+    /// independent of the document, so this runs off the main thread while
+    /// editing goes on.
+    func write(_ project: OpaquePointer) throws -> Int {
         let fm = FileManager.default
-        let temp = directory.appendingPathComponent("\(Self.tempPrefix)\(UUID().uuidString).ply")
-        let status = cruth_mesh_save(snapshot, temp.path(percentEncoded: false))
+        let status = cruth_project_save(project, file.path(percentEncoded: false))
         guard status == CRUTH_OK else {
-            let detail = String(cString: cruth_last_error())
-            try? fm.removeItem(at: temp)
-            throw AutosaveError(description: "\(String(cString: cruth_status_string(status))): \(detail)")
+            throw AutosaveError(description: "\(String(cString: cruth_status_string(status))): " +
+                                String(cString: cruth_last_error()))
         }
-        do {
-            if fm.fileExists(atPath: file.path) {
-                _ = try fm.replaceItemAt(file, withItemAt: temp)
-            } else {
-                try fm.moveItem(at: temp, to: file)
-            }
-        } catch {
-            try? fm.removeItem(at: temp)
-            throw error
-        }
+        // The project now holds everything the older PLY did, and more.
+        if fm.fileExists(atPath: legacyFile.path) { try? fm.removeItem(at: legacyFile) }
         return (try? fm.attributesOfItem(atPath: file.path))?[.size] as? Int ?? 0
     }
 
-    /// Loads the autosave. A missing file gives nil; an unreadable one, or one
-    /// whose last restore never finished, is moved aside and also gives nil.
-    /// On success the restore marker stays until `confirmRestore`.
-    func load() -> OpaquePointer? {
+    /// Loads the autosave (the project, else an older build's PLY). A missing
+    /// file gives nil; an unreadable one, or one whose last restore never
+    /// finished, is moved aside and also gives nil. On success the restore marker
+    /// stays until `confirmRestore`.
+    func load() -> RestoredSession? {
         let fm = FileManager.default
         let interrupted = fm.fileExists(atPath: restoreMarker.path)
         // The marker belongs to one restore attempt: drop it whatever happens next.
         try? fm.removeItem(at: restoreMarker)
-        guard exists else { return nil }
+        let source = fm.fileExists(atPath: file.path) ? file : legacyFile
+        guard fm.fileExists(atPath: source.path) else { return nil }
         if interrupted {
             Log.autosave.error("The last restore did not finish")
-            moveAside()
+            moveAside(source)
             return nil
         }
         fm.createFile(atPath: restoreMarker.path, contents: nil)
         var doc: OpaquePointer?
-        let status = cruth_document_load(file.path(percentEncoded: false), &doc)
+        var project: OpaquePointer?
+        var status: CruthStatus
+        if source == file {
+            status = cruth_project_load(source.path(percentEncoded: false), &project)
+            if status == CRUTH_OK, let project { status = cruth_project_make_document(project, &doc) }
+        } else {
+            status = cruth_document_load(source.path(percentEncoded: false), &doc)
+        }
         guard status == CRUTH_OK, let doc else {
             Log.autosave.error("Restore failed: \(String(cString: cruth_status_string(status))): " +
                                String(cString: cruth_last_error()))
+            if let project { cruth_project_destroy(project) }
             try? fm.removeItem(at: restoreMarker)
-            moveAside()
+            moveAside(source)
             return nil
         }
         guard cruth_document_triangle_count(doc) > 0 else {
             Log.autosave.error("Restore failed: the autosave has no faces")
             cruth_document_destroy(doc)
+            if let project { cruth_project_destroy(project) }
             try? fm.removeItem(at: restoreMarker)
-            moveAside()
+            moveAside(source)
             return nil
         }
-        return doc
+        return RestoredSession(document: doc, project: project)
     }
 
     /// The restore is no longer at risk: the mesh drew, the app left the
@@ -163,19 +182,20 @@ struct AutosaveStore {
         Log.autosave.info("Restore confirmed: \(reason)")
     }
 
-    /// Keeps a broken autosave as broken-<date>.ply for later inspection.
-    private func moveAside() {
+    /// Keeps a broken autosave as broken-<date>.<extension> for later inspection.
+    private func moveAside(_ source: URL) {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        let target = directory.appendingPathComponent("\(Self.brokenPrefix)\(formatter.string(from: Date())).ply")
+        let target = directory.appendingPathComponent(
+            "\(Self.brokenPrefix)\(formatter.string(from: Date())).\(source.pathExtension)")
         do {
             try? FileManager.default.removeItem(at: target)
-            try FileManager.default.moveItem(at: file, to: target)
+            try FileManager.default.moveItem(at: source, to: target)
             Log.autosave.error("Moved the autosave aside to \(target.lastPathComponent)")
         } catch {
             Log.autosave.error("Cannot move the autosave aside: \(error.localizedDescription); deleting it")
-            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: source)
         }
         pruneBroken()
     }
@@ -183,7 +203,7 @@ struct AutosaveStore {
     /// Keeps the newest few broken autosaves; their dated names sort oldest first.
     private func pruneBroken() {
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-            .filter { $0.hasPrefix(Self.brokenPrefix) && $0.hasSuffix(".ply") }
+            .filter { $0.hasPrefix(Self.brokenPrefix) && ($0.hasSuffix(".cruth") || $0.hasSuffix(".ply")) }
             .sorted()
         for name in names.dropLast(Self.brokenKept) {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
@@ -192,10 +212,12 @@ struct AutosaveStore {
     }
 
     func clear() {
-        do {
-            if exists { try FileManager.default.removeItem(at: file) }
-        } catch {
-            Log.autosave.error("Cannot delete the autosave: \(error.localizedDescription)")
+        for url in [file, legacyFile] where FileManager.default.fileExists(atPath: url.path) {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                Log.autosave.error("Cannot delete the autosave: \(error.localizedDescription)")
+            }
         }
     }
 }

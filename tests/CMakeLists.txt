@@ -6,6 +6,7 @@ add_executable(cruth_tests
   test_texture.cpp
   test_retopo.cpp
   test_uv_stage.cpp
+  test_project.cpp
   c_header_check.c
 )
 target_link_libraries(cruth_tests PRIVATE Cruth::core cruth_warnings)
@@ -22,6 +23,8 @@ if(TARGET cruth-cli)
       -DRETOPO_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/data/retopo_capsule.stroke
       -DRETOPO_TOOLS_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/data/retopo_tools.stroke
       -DUV_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/data/uv_stage.stroke
+      -DPROJECT_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/data/project.stroke
+      -DPROJECT_RELOAD_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/data/project_reload.stroke
       -DWORK=${CMAKE_CURRENT_BINARY_DIR}/cli_chain
       -DPYTHON=$<$<BOOL:${Python3_FOUND}>:${Python3_EXECUTABLE}>
       -DCHECKER=${CMAKE_CURRENT_SOURCE_DIR}/tools/check_images.py

@@ -64,10 +64,30 @@ struct MirrorResult {
 };
 MirrorResult mirrored_x(const Mesh& mesh, float tolerance);
 
+// What a project file keeps of a cage in progress: everything except the
+// reference surface (the document's finest level) and the undo history.
+struct RetopoState {
+    Mesh mesh;
+    std::vector<Index> last_contour;  // the loop the next contour bridges to
+    std::vector<Vec3> pen_positions;  // pending quad-pen taps (0..3)...
+    std::vector<Index> pen_vertices;  // ...and the cage vertex each reuses, or kInvalidIndex
+    std::size_t pen_fixed = 1;        // 2 while a chain continues from a quad's last edge
+    float weld_radius = 0;
+    bool mirror_x = false;
+    float mirror_tolerance = 0;
+};
+
+// Checks a state read from a file: indices in range, finite positions and
+// radii, a consistent quad-pen chain.
+Status check_retopo_state(const RetopoState& state);
+
 class RetopoMesh {
 public:
     explicit RetopoMesh(const Mesh& reference);
     RetopoMesh(const Mesh& reference, Mesh start);  // continue an existing retopology
+    // Reopens a saved cage (check it with check_retopo_state first) with an empty history.
+    RetopoMesh(const Mesh& reference, const RetopoState& state);
+    RetopoState state() const;
 
     const Mesh& mesh() const { return mesh_; }
     float weld_radius = 0;  // 0 = 1% of the reference's diagonal

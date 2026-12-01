@@ -4,26 +4,36 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <memory>
 #include <new>
 #include <string>
 
 #include "cruth/document.hpp"
 #include "cruth/mesh_io.hpp"
 #include "cruth/primitives.hpp"
+#include "cruth/project.hpp"
 #include "cruth/retopo.hpp"
 
 struct CruthRetopo {
     cruth::RetopoMesh retopo;
     explicit CruthRetopo(const cruth::Mesh& reference) : retopo(reference) {}
+    CruthRetopo(const cruth::Mesh& reference, const cruth::RetopoState& state) : retopo(reference, state) {}
 };
 
+// Owns its document; a document made from a capture is held by pointer.
 struct CruthDocument {
-    cruth::Document doc;
-    explicit CruthDocument(cruth::Mesh mesh) : doc(std::move(mesh)) {}
+    std::unique_ptr<cruth::Document> owned;
+    cruth::Document& doc;
+    explicit CruthDocument(cruth::Mesh mesh) : owned(std::make_unique<cruth::Document>(std::move(mesh))), doc(*owned) {}
+    explicit CruthDocument(std::unique_ptr<cruth::Document> d) : owned(std::move(d)), doc(*owned) {}
 };
 
 struct CruthMesh {
     cruth::Mesh mesh;
+};
+
+struct CruthProject {
+    cruth::ProjectSnapshot project;
 };
 
 namespace {
@@ -191,9 +201,10 @@ CruthStatus cruth_document_load(const char* path, CruthDocument** out) {
     if (!out || !path) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
     *out = nullptr;
     return guarded([&] {
-        auto mesh = cruth::load_mesh(path);
-        if (!mesh) return from_error(mesh.error());
-        return make_document(std::move(mesh).value(), out);
+        auto doc = cruth::Document::load(path);  // meshes and .cruth projects
+        if (!doc) return from_error(doc.error());
+        *out = new CruthDocument(std::move(doc).value());
+        return CRUTH_OK;
     });
 }
 
@@ -377,6 +388,8 @@ CruthStatus cruth_document_set_level(CruthDocument* doc, int32_t level) {
 void cruth_document_set_base_locked(CruthDocument* doc, bool locked) {
     if (doc) doc->doc.set_base_locked(locked);
 }
+
+bool cruth_document_base_locked(const CruthDocument* doc) { return doc && doc->doc.base_locked(); }
 
 CruthStatus cruth_document_voxel_remesh(CruthDocument* doc, int32_t resolution) {
     if (!doc || resolution < 8 || resolution > 512) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "resolution must be 8..512");
@@ -696,6 +709,113 @@ CruthStatus cruth_document_decimate(CruthDocument* doc, uint64_t target_triangle
     if (!doc || target_triangles < 4) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "target must be >= 4 triangles");
     return guarded([&] {
         doc->doc.decimate(static_cast<std::size_t>(target_triangles));
+        return CRUTH_OK;
+    });
+}
+
+// Projects -------------------------------------------------------------------
+
+CruthStatus cruth_project_capture(const CruthDocument* doc, const CruthVec3* guide_points,
+                                  const uint32_t* guide_stroke_sizes, uint32_t guide_stroke_count,
+                                  const CruthRetopo* retopo, CruthProject** out) {
+    if (!out) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    *out = nullptr;
+    if (!doc) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    if (guide_stroke_count && (!guide_points || !guide_stroke_sizes)) {
+        return fail(CRUTH_ERROR_INVALID_ARGUMENT, "guide strokes need points and sizes");
+    }
+    return guarded([&] {
+        auto project = std::make_unique<CruthProject>();
+        project->project.document = doc->doc.capture();
+        std::size_t offset = 0;
+        project->project.guides.reserve(guide_stroke_count);
+        for (uint32_t s = 0; s < guide_stroke_count; ++s) {
+            project->project.guides.push_back(to_points(guide_points + offset, guide_stroke_sizes[s]));
+            offset += guide_stroke_sizes[s];
+        }
+        if (retopo) project->project.cage = retopo->retopo.state();
+        *out = project.release();
+        return CRUTH_OK;
+    });
+}
+
+CruthStatus cruth_project_save(const CruthProject* project, const char* path) {
+    if (!project || !path) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] {
+        auto s = cruth::save_project(project->project, path);
+        return s ? CRUTH_OK : from_error(s.error());
+    });
+}
+
+CruthStatus cruth_project_load(const char* path, CruthProject** out) {
+    if (!out) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    *out = nullptr;
+    if (!path) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] {
+        auto loaded = cruth::load_project(path);
+        if (!loaded) return from_error(loaded.error());
+        *out = new CruthProject{std::move(loaded).value()};
+        return CRUTH_OK;
+    });
+}
+
+void cruth_project_destroy(CruthProject* project) { delete project; }
+
+CruthStatus cruth_project_make_document(const CruthProject* project, CruthDocument** out) {
+    if (!out) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    *out = nullptr;
+    if (!project) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    return guarded([&] {
+        auto doc = cruth::Document::from_capture(project->project.document);
+        if (!doc) return from_error(doc.error());
+        *out = new CruthDocument(std::move(doc).value());
+        return CRUTH_OK;
+    });
+}
+
+int32_t cruth_project_level_count(const CruthProject* project) {
+    return project && project->project.document.stack ? project->project.document.stack->level_count() : 0;
+}
+
+int32_t cruth_project_level(const CruthProject* project) { return project ? project->project.document.level : 0; }
+
+uint32_t cruth_project_guide_stroke_count(const CruthProject* project) {
+    return project ? static_cast<uint32_t>(project->project.guides.size()) : 0;
+}
+
+size_t cruth_project_guide_point_count(const CruthProject* project) {
+    if (!project) return 0;
+    std::size_t n = 0;
+    for (const auto& stroke : project->project.guides) n += stroke.size();
+    return n;
+}
+
+CruthStatus cruth_project_copy_guides(const CruthProject* project, CruthVec3* points, size_t point_capacity,
+                                      uint32_t* stroke_sizes, size_t size_capacity) {
+    if (!project) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    const auto& guides = project->project.guides;
+    const std::size_t total = cruth_project_guide_point_count(project);
+    if (point_capacity < total || size_capacity < guides.size()) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "buffer too small");
+    if ((total && !points) || (!guides.empty() && !stroke_sizes)) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    std::size_t k = 0;
+    for (std::size_t s = 0; s < guides.size(); ++s) {
+        stroke_sizes[s] = static_cast<uint32_t>(guides[s].size());
+        for (const auto& p : guides[s]) points[k++] = to_c(p);
+    }
+    return CRUTH_OK;
+}
+
+bool cruth_project_has_retopo(const CruthProject* project) { return project && project->project.cage.has_value(); }
+
+CruthStatus cruth_project_make_retopo(const CruthProject* project, CruthDocument* doc, CruthRetopo** out) {
+    if (!out) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    *out = nullptr;
+    if (!project || !doc) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "null argument");
+    if (!project->project.cage) return fail(CRUTH_ERROR_INVALID_ARGUMENT, "the project has no retopology cage");
+    return guarded([&] {
+        auto checked = cruth::check_retopo_state(*project->project.cage);
+        if (!checked) return from_error(checked.error());
+        *out = new CruthRetopo(doc->doc.sculpt_reference(), *project->project.cage);
         return CRUTH_OK;
     });
 }

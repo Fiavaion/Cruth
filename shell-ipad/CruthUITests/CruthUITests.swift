@@ -17,7 +17,9 @@ final class CruthUITests: XCTestCase {
 
     /// Each test autosaves into its own empty folder, so no test restores another's sculpt.
     private var autosaveDirectory: URL!
-    private var autosaveFile: URL { autosaveDirectory.appendingPathComponent("autosave.ply") }
+    private var autosaveFile: URL { autosaveDirectory.appendingPathComponent("autosave.cruth") }
+    /// The autosave of builds before project files, which must still restore.
+    private var legacyAutosaveFile: URL { autosaveDirectory.appendingPathComponent("autosave.ply") }
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -475,10 +477,8 @@ final class CruthUITests: XCTestCase {
 
     func testCorruptAutosaveStartsOnTheDefaultSphere() throws {
         app.terminate()
-        // A truncated PLY: the header promises 1,000 vertices, the body holds four bytes.
-        let header = "ply\nformat binary_little_endian 1.0\nelement vertex 1000\n" +
-            "property float x\nproperty float y\nproperty float z\nend_header\n"
-        try (Data(header.utf8) + Data([1, 2, 3, 4])).write(to: autosaveFile)
+        // A truncated project: the header, then the start of a chunk and nothing more.
+        try (Data("CRUTHPRJ".utf8) + Data([0, 0, 1, 0, 0, 0, 0, 0]) + Data("META".utf8) + Data([0, 0])).write(to: autosaveFile)
 
         launchApp()
         waitForVertexCount(initialVertices, timeout: 30)
@@ -489,8 +489,96 @@ final class CruthUITests: XCTestCase {
         XCTAssertEqual(message.label, "The last session could not be restored and was set aside")
         XCTAssertFalse(FileManager.default.fileExists(atPath: autosaveFile.path), "the broken autosave was left in place")
         let names = try FileManager.default.contentsOfDirectory(atPath: autosaveDirectory.path)
-        XCTAssertTrue(names.contains { $0.hasPrefix("broken-") && $0.hasSuffix(".ply") },
+        XCTAssertTrue(names.contains { $0.hasPrefix("broken-") && $0.hasSuffix(".cruth") },
                       "the broken autosave was not kept aside: \(names)")
+    }
+
+    func testOlderPlyAutosaveStillRestores() throws {
+        app.terminate()
+        // What builds before project files left behind: the current level as PLY (a cube here).
+        let ply = "ply\nformat ascii 1.0\nelement vertex 8\nproperty float x\nproperty float y\nproperty float z\n" +
+            "element face 6\nproperty list uchar int vertex_indices\nend_header\n" +
+            "-1 -1 -1\n1 -1 -1\n1 1 -1\n-1 1 -1\n-1 -1 1\n1 -1 1\n1 1 1\n-1 1 1\n" +
+            "4 0 3 2 1\n4 4 5 6 7\n4 0 1 5 4\n4 2 3 7 6\n4 1 2 6 5\n4 0 4 7 3\n"
+        try Data(ply.utf8).write(to: legacyAutosaveFile)
+
+        launchApp()
+        waitForVertexCount(8, timeout: 30)
+        let message = app.staticTexts["statusMessage"]
+        XCTAssertTrue(message.waitForExistence(timeout: 10), "no restore message")
+        XCTAssertTrue(message.label.hasPrefix("Restored your last session (saved by an older Cruth)"),
+                      "unexpected message: \(message.label)")
+        XCTAssertFalse(undoButton.isEnabled)
+    }
+
+    func testLevelsAndGuidesSurviveARelaunch() {
+        app.terminate()
+        launchApp(autosaveDelay: 3600)  // only leaving the foreground saves
+        waitForVertexCount(initialVertices, timeout: 30)
+        for vertices in [24_578, 98_306] {
+            app.buttons["topologyMenu"].tap()
+            let subdivide = app.buttons["Subdivide (Add Level)"].firstMatch
+            XCTAssertTrue(subdivide.waitForExistence(timeout: 10))
+            subdivide.tap()
+            waitForVertexCount(vertices, timeout: 60)
+        }
+        setFingerSculpting(true)
+        drag(from: CGVector(dx: 0.42, dy: 0.5), to: CGVector(dx: 0.58, dy: 0.5))
+        app.buttons["levelDownButton"].tap()
+        waitForVertexCount(24_578, timeout: 30)
+        let indicator = app.staticTexts["levelLabel"]
+        XCTAssertEqual(indicator.label, "L1/2")
+        selectMode("Guides")
+        let guides = app.staticTexts["guideCount"]
+        XCTAssertTrue(guides.waitForExistence(timeout: 10))
+        drag(from: CGVector(dx: 0.42, dy: 0.45), to: CGVector(dx: 0.58, dy: 0.55))
+        waitFor(guides, "label == '1 strokes'", timeout: 10, "guide stroke was not recorded")
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(waitForFile(autosaveFile, timeout: 20), "backgrounding did not write the project autosave")
+        app.terminate()
+
+        launchApp()
+        waitForVertexCount(24_578, timeout: 60)
+        let message = app.staticTexts["statusMessage"]
+        XCTAssertTrue(message.waitForExistence(timeout: 10), "no restore message after relaunch")
+        XCTAssertTrue(message.label.hasPrefix("Restored your last session"), "unexpected message: \(message.label)")
+        XCTAssertEqual(app.staticTexts["levelLabel"].label, "L1/2", "the level or level count was not restored")
+        XCTAssertFalse(undoButton.isEnabled, "a restored session starts with no undo history")
+        selectMode("Guides")
+        XCTAssertTrue(guides.waitForExistence(timeout: 10))
+        XCTAssertEqual(guides.label, "1 strokes", "the guide stroke was not restored")
+        // The finer level came back too: stepping up shows its vertices.
+        selectMode("Sculpt")
+        app.buttons["levelUpButton"].tap()
+        waitForVertexCount(98_306, timeout: 30)
+    }
+
+    func testRetopoCageSurvivesARelaunch() {
+        app.terminate()
+        launchApp(autosaveDelay: 3600)
+        waitForVertexCount(initialVertices, timeout: 30)
+        let stats = openRetopo(tool: "quadPen")
+        for corner in [CGVector(dx: 0.45, dy: 0.42), CGVector(dx: 0.55, dy: 0.42),
+                       CGVector(dx: 0.55, dy: 0.58), CGVector(dx: 0.45, dy: 0.58)] {
+            tap(corner)
+        }
+        waitFor(stats, "label BEGINSWITH '1 quads'", timeout: 10,
+                "four quad-pen taps did not make a quad (message: \(statusMessage()))")
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(waitForFile(autosaveFile, timeout: 20), "backgrounding did not write the project autosave")
+        app.terminate()
+
+        launchApp()
+        let restored = app.staticTexts["retopoStats"]
+        XCTAssertTrue(restored.waitForExistence(timeout: 30), "Retopo mode did not reopen with the saved cage")
+        XCTAssertTrue(restored.label.hasPrefix("1 quads"), "the cage was not restored: \(restored.label)")
+        // The quad-pen chain carried on from the quad's last edge.
+        XCTAssertTrue(app.staticTexts["quadPenPending"].label.hasPrefix("2 taps"),
+                      "pending taps: \(app.staticTexts["quadPenPending"].label)")
+        XCTAssertFalse(undoButton.isEnabled, "the reopened cage starts with no cage history")
+        XCTAssertEqual(vertexCount(), initialVertices)
     }
 
     func testNewSculptAsksThenResetsAndClearsTheAutosave() {

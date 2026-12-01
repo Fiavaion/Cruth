@@ -221,6 +221,56 @@ RetopoMesh::RetopoMesh(const Mesh& reference) : reference_(reference) {
 
 RetopoMesh::RetopoMesh(const Mesh& reference, Mesh start) : RetopoMesh(reference) { mesh_ = std::move(start); }
 
+Status check_retopo_state(const RetopoState& s) {
+    auto bad = [](const std::string& what) { return Error{ErrorCode::Parse, "retopology cage: " + what}; };
+    const Mesh& m = s.mesh;
+    for (Vec3 p : m.positions) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return bad("position is not finite");
+    }
+    if (!m.is_valid()) return bad("face index out of range or face with < 3 corners");
+    const std::size_t n = m.vertex_count();
+    for (Index v : s.last_contour) {
+        if (v >= n) return bad("contour vertex out of range");
+    }
+    if (s.pen_positions.size() != s.pen_vertices.size() || s.pen_positions.size() > 3) return bad("bad quad-pen taps");
+    for (std::size_t i = 0; i < s.pen_positions.size(); ++i) {
+        const Vec3 p = s.pen_positions[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return bad("quad-pen tap is not finite");
+        if (s.pen_vertices[i] != kInvalidIndex && s.pen_vertices[i] >= n) return bad("quad-pen vertex out of range");
+    }
+    if (!(s.pen_fixed == 1 || (s.pen_fixed == 2 && s.pen_positions.size() >= 2))) return bad("bad quad-pen chain");
+    if (!std::isfinite(s.weld_radius) || s.weld_radius < 0) return bad("bad weld radius");
+    if (!std::isfinite(s.mirror_tolerance) || s.mirror_tolerance < 0) return bad("bad mirror tolerance");
+    return Status::ok();
+}
+
+RetopoMesh::RetopoMesh(const Mesh& reference, const RetopoState& state) : RetopoMesh(reference) {
+    mesh_ = state.mesh;
+    last_contour_ = state.last_contour;
+    for (std::size_t i = 0; i < state.pen_positions.size() && i < state.pen_vertices.size(); ++i) {
+        pen_.push_back({state.pen_positions[i], state.pen_vertices[i]});
+    }
+    pen_fixed_ = state.pen_fixed;
+    weld_radius = state.weld_radius;
+    mirror_x = state.mirror_x;
+    mirror_tolerance = state.mirror_tolerance;
+}
+
+RetopoState RetopoMesh::state() const {
+    RetopoState s;
+    s.mesh = mesh_;
+    s.last_contour = last_contour_;
+    for (const PenTap& t : pen_) {
+        s.pen_positions.push_back(t.position);
+        s.pen_vertices.push_back(t.vertex);
+    }
+    s.pen_fixed = pen_fixed_;
+    s.weld_radius = weld_radius;
+    s.mirror_x = mirror_x;
+    s.mirror_tolerance = mirror_tolerance;
+    return s;
+}
+
 Vec3 RetopoMesh::snap(Vec3 p) const {
     auto cp = reference_.closest_point(p);
     return cp ? cp->point : p;
