@@ -199,6 +199,7 @@ typedef struct CruthRetopo CruthRetopo;
 
 typedef struct CruthRetopoStats {
     uint64_t vertices, quads, triangles, ngons, poles, boundary_edges;
+    uint64_t mirror_crossing_faces; /* with Mirror X on: faces across (or in) the centre plane, kept unmirrored */
 } CruthRetopoStats;
 
 /* Starts a retopology over the document's most detailed level. */
@@ -265,7 +266,52 @@ CruthStatus cruth_retopo_insert_loop(CruthRetopo* retopo, uint32_t a, uint32_t b
 CruthStatus cruth_retopo_insert_loop_around(CruthRetopo* retopo, const CruthVec3* stroke, uint32_t count,
                                             uint32_t* loop_vertices);
 
-/* Undo history of cage edits (strips, contours, quads, loops, slides, relax),
+/* Cage vertex nearest to point within radius (object-space units): its index and
+ * (nullable) position. Returns false when no vertex is that close. */
+bool cruth_retopo_nearest_vertex(const CruthRetopo* retopo, CruthVec3 point, float radius, uint32_t* vertex,
+                                 CruthVec3* position);
+
+/* Tweak (T-03): drag one cage vertex over the surface.
+ * begin:     picks the vertex (CRUTH_ERROR_INVALID_ARGUMENT if there is none).
+ * update:    moves it to the surface point nearest point (NaN is ignored).
+ * candidate: the vertex the drop would weld onto: the nearest other cage vertex
+ *            within merge_radius. Returns false when there is none.
+ * end:       finishes. A vertex dropped within merge_radius (<= 0: never) of
+ *            another welds onto it; faces that collapse below three corners and
+ *            duplicate faces go. merged (nullable) says whether it welded. A weld
+ *            that would make the cage non-manifold, pinch or fold a face returns
+ *            CRUTH_ERROR_INVALID_ARGUMENT and the vertex stays where it was dropped.
+ * cancel:    restores the cage and its redo history as they were at begin.
+ * begin..end, weld included, is one cage undo step, taken on the first update
+ * that moves the vertex. Any other edit also ends the tweak. */
+CruthStatus cruth_retopo_tweak_begin(CruthRetopo* retopo, uint32_t vertex);
+void cruth_retopo_tweak_update(CruthRetopo* retopo, CruthVec3 point);
+bool cruth_retopo_tweak_candidate(const CruthRetopo* retopo, float merge_radius, CruthVec3* position);
+CruthStatus cruth_retopo_tweak_end(CruthRetopo* retopo, float merge_radius, bool* merged);
+void cruth_retopo_tweak_cancel(CruthRetopo* retopo);
+
+/* Deletes the cage face nearest to point (within radius, object-space units) and
+ * any vertex it leaves unused; one cage undo step. CRUTH_ERROR_INVALID_ARGUMENT,
+ * nothing changed, when no face is that close. */
+CruthStatus cruth_retopo_delete_face_near(CruthRetopo* retopo, CruthVec3 point, float radius);
+
+/* Mirror X: when enabled, stats, problem markers and apply use the cage plus its
+ * mirror image across x = 0. Vertices within tolerance (<= 0: 1% of the sculpt's
+ * diagonal) of the plane move onto it and are shared by both halves. Faces across
+ * the plane are kept once and counted in stats.mirror_crossing_faces. The cage
+ * itself, its edges and its undo history stay one-sided. */
+void cruth_retopo_set_mirror_x(CruthRetopo* retopo, bool enabled, float tolerance);
+bool cruth_retopo_mirror_x(const CruthRetopo* retopo);
+/* Edges of the mirrored half only, as cruth_retopo_copy_edges writes them; 0 when off. */
+size_t cruth_retopo_copy_mirror_edges(const CruthRetopo* retopo, float* out, size_t float_capacity);
+
+/* Problem markers (T-05), mirrored when Mirror X is on: poles (interior vertices
+ * whose valence is not 4) and the centroids of faces that are not quads. Return
+ * the count; write at most capacity. */
+size_t cruth_retopo_copy_poles(const CruthRetopo* retopo, CruthVec3* out, size_t capacity);
+size_t cruth_retopo_copy_non_quads(const CruthRetopo* retopo, CruthVec3* out, size_t capacity);
+
+/* Undo history of cage edits (strips, contours, quads, loops, slides, tweaks, deletes, relax),
  * separate from the document's: cruth_retopo_apply is the document's undo step. */
 bool cruth_retopo_undo(CruthRetopo* retopo);
 bool cruth_retopo_redo(CruthRetopo* retopo);
@@ -275,8 +321,8 @@ CruthRetopoStats cruth_retopo_stats(const CruthRetopo* retopo);
 /* Edges as line segments for an overlay: 6 floats per edge. Returns the edge count;
  * writes at most float_capacity / 6 edges. */
 size_t cruth_retopo_copy_edges(const CruthRetopo* retopo, float* out, size_t float_capacity);
-/* Replaces the document's object with the retopology (undoable) and carries the
- * sculpt over as detail_levels multires levels. */
+/* Replaces the document's object with the retopology (mirrored when Mirror X is
+ * on; undoable) and carries the sculpt over as detail_levels multires levels. */
 CruthStatus cruth_retopo_apply(const CruthRetopo* retopo, CruthDocument* doc, int32_t detail_levels);
 
 /* Game asset (decimate + unwrap + bake) ------------------------------------ */

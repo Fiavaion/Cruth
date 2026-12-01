@@ -68,7 +68,7 @@ enum ShadingMode: String, CaseIterable, Identifiable {
 }
 
 enum RetopoTool: String, CaseIterable, Identifiable {
-    case contour, strip, quadPen, slideLoop, insertLoop, loopAround
+    case contour, strip, quadPen, slideLoop, insertLoop, loopAround, tweak, delete
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -78,6 +78,8 @@ enum RetopoTool: String, CaseIterable, Identifiable {
         case .slideLoop: return "Slide Loop"
         case .insertLoop: return "Insert Loop"
         case .loopAround: return "Loop Around"
+        case .tweak: return "Tweak"
+        case .delete: return "Delete"
         }
     }
 
@@ -87,8 +89,8 @@ enum RetopoTool: String, CaseIterable, Identifiable {
     var input: Input {
         switch self {
         case .contour, .strip, .loopAround: return .stroke
-        case .quadPen, .insertLoop: return .tap
-        case .slideLoop: return .drag
+        case .quadPen, .insertLoop, .delete: return .tap
+        case .slideLoop, .tweak: return .drag
         }
     }
 }
@@ -282,6 +284,18 @@ final class SculptSession: ObservableObject {
     @Published private(set) var retopoCanUndo = false
     @Published private(set) var retopoCanRedo = false
     @Published private(set) var quadPenPending: [SIMD3<Float>] = []
+    /// Mirror X: the cage is built on one side; stats and Apply use it mirrored across x = 0.
+    @Published var mirrorX = false {
+        didSet {
+            guard mirrorX != oldValue else { return }
+            Log.input.info("Retopo Mirror X \(mirrorX ? "on" : "off")")
+            if let retopo { cruth_retopo_set_mirror_x(retopo, mirrorX, 0) }
+            refreshRetopo()
+        }
+    }
+    @Published private(set) var retopoMirrorEdges: [SIMD3<Float>] = []  // pairs, the mirrored half only
+    @Published private(set) var retopoPoles: [SIMD3<Float>] = []        // PRD T-05 markers
+    @Published private(set) var retopoNonQuads: [SIMD3<Float>] = []     // centroids of non-quad faces
     private var retopo: OpaquePointer?
 
     /// Undo and redo act on the cage while a retopology is open, else on the document.
@@ -362,6 +376,7 @@ final class SculptSession: ObservableObject {
                 return
             }
             retopo = handle
+            cruth_retopo_set_mirror_x(handle, mirrorX, 0)
             refreshRetopo()
         }
         mode = newMode
@@ -392,7 +407,7 @@ final class SculptSession: ObservableObject {
                     let status = cruth_retopo_insert_loop_around(retopo, buffer.baseAddress, UInt32(buffer.count), &loop)
                     if status == CRUTH_OK { flash("Loop of \(loop) vertices added") }
                     return status
-                case .quadPen, .slideLoop, .insertLoop:
+                case .quadPen, .slideLoop, .insertLoop, .tweak, .delete:
                     return CRUTH_OK  // tap and drag tools take no strokes
                 }
             }
@@ -456,6 +471,65 @@ final class SculptSession: ObservableObject {
         refreshRetopo()
     }
 
+    /// The cage vertex nearest to point within radius (object-space units).
+    func nearestCageVertex(to point: SIMD3<Float>, within radius: Float) -> (index: UInt32, position: SIMD3<Float>)? {
+        guard let retopo else { return nil }
+        var index: UInt32 = 0
+        var position = CruthVec3()
+        guard cruth_retopo_nearest_vertex(retopo, CruthVec3(x: point.x, y: point.y, z: point.z), radius,
+                                          &index, &position) else { return nil }
+        return (index, SIMD3(position.x, position.y, position.z))
+    }
+
+    /// Tweak (PRD T-03): starts dragging a cage vertex. The whole drag, and the
+    /// weld on drop, is one cage undo step.
+    func beginTweak(vertex: UInt32) -> Bool {
+        guard let retopo, !isBusy else { return false }
+        let status = cruth_retopo_tweak_begin(retopo, vertex)
+        if status != CRUTH_OK { flash(status) }
+        return status == CRUTH_OK
+    }
+
+    /// Moves the tweaked vertex to the surface point nearest point.
+    func updateTweak(_ point: SIMD3<Float>) {
+        guard let retopo, !isBusy else { return }
+        cruth_retopo_tweak_update(retopo, CruthVec3(x: point.x, y: point.y, z: point.z))
+        refreshRetopo()
+    }
+
+    /// Where the dragged vertex would weld if dropped now, if anywhere.
+    func tweakCandidate(within radius: Float) -> SIMD3<Float>? {
+        guard let retopo else { return nil }
+        var position = CruthVec3()
+        guard cruth_retopo_tweak_candidate(retopo, radius, &position) else { return nil }
+        return SIMD3(position.x, position.y, position.z)
+    }
+
+    /// Drops the vertex, welding it onto another within mergeRadius.
+    func endTweak(mergeRadius: Float) {
+        guard let retopo else { return }
+        var merged = false
+        let status = cruth_retopo_tweak_end(retopo, mergeRadius, &merged)
+        if status != CRUTH_OK { flash(status) } else if merged { flash("Vertices welded") }
+        refreshRetopo()
+    }
+
+    /// A drag that turned into navigation: put the vertex back.
+    func cancelTweak() {
+        guard let retopo else { return }
+        cruth_retopo_tweak_cancel(retopo)
+        refreshRetopo()
+    }
+
+    /// Delete (PRD T-03): removes the cage face nearest to point, within radius.
+    func deleteFace(near point: SIMD3<Float>, within radius: Float) {
+        guard let retopo, !isBusy else { return }
+        let status = cruth_retopo_delete_face_near(retopo, CruthVec3(x: point.x, y: point.y, z: point.z), radius)
+        if status != CRUTH_OK { flash(retopoStats.quads + retopoStats.triangles + retopoStats.ngons == 0
+                                          ? "Draw some of the cage first." : "Tap on a cage face") }
+        refreshRetopo()
+    }
+
     private func nearestEdge(to point: SIMD3<Float>) -> (a: UInt32, b: UInt32)? {
         guard let retopo else { return nil }
         var a: UInt32 = 0, b: UInt32 = 0
@@ -484,9 +558,10 @@ final class SculptSession: ObservableObject {
             message = "Draw contours or strips first."
             return
         }
-        // A slide still under a finger (Apply tapped with a second finger) would
-        // keep moving the cage while Apply copies it; finish it first.
+        // A slide or tweak still under a finger (Apply tapped with a second finger)
+        // would keep moving the cage while Apply copies it; finish it first.
         cruth_retopo_slide_loop_end(retopo)
+        _ = cruth_retopo_tweak_end(retopo, 0, nil)
         liftQuadPen()
         let levels: Int32 = keepDetail ? 2 : 0
         runInBackground("Applying retopology…", command: "Apply retopo, \(levels) detail levels",
@@ -507,6 +582,9 @@ final class SculptSession: ObservableObject {
         retopoCanUndo = false
         retopoCanRedo = false
         quadPenPending = []
+        retopoMirrorEdges = []
+        retopoPoles = []
+        retopoNonQuads = []
         if mode == .retopo { mode = .sculpt }
     }
 
@@ -529,6 +607,24 @@ final class SculptSession: ObservableObject {
         retopoEdges = stride(from: 0, to: floats.count, by: 3).map {
             SIMD3(floats[$0], floats[$0 + 1], floats[$0 + 2])
         }
+        let mirrored = cruth_retopo_copy_mirror_edges(retopo, nil, 0)
+        var mirrorFloats = [Float](repeating: 0, count: mirrored * 6)
+        mirrorFloats.withUnsafeMutableBufferPointer { buffer in
+            _ = cruth_retopo_copy_mirror_edges(retopo, buffer.baseAddress, buffer.count)
+        }
+        retopoMirrorEdges = stride(from: 0, to: mirrorFloats.count, by: 3).map {
+            SIMD3(mirrorFloats[$0], mirrorFloats[$0 + 1], mirrorFloats[$0 + 2])
+        }
+        retopoPoles = Self.copyPoints(retopo, cruth_retopo_copy_poles)
+        retopoNonQuads = Self.copyPoints(retopo, cruth_retopo_copy_non_quads)
+    }
+
+    /// Calls a count-then-copy point query twice: once for the count, once to fill.
+    private static func copyPoints(_ retopo: OpaquePointer,
+                                   _ copy: (OpaquePointer?, UnsafeMutablePointer<CruthVec3>?, Int) -> Int) -> [SIMD3<Float>] {
+        var points = [CruthVec3](repeating: CruthVec3(), count: copy(retopo, nil, 0))
+        points.withUnsafeMutableBufferPointer { buffer in _ = copy(retopo, buffer.baseAddress, buffer.count) }
+        return points.map { SIMD3($0.x, $0.y, $0.z) }
     }
 
     // MARK: Documents

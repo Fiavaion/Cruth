@@ -305,6 +305,75 @@ final class CruthUITests: XCTestCase {
                 "two-finger tap did not undo the strip (message: \(statusMessage()))")
     }
 
+    func testRetopoTweakMovesAVertexAndWeldsOnDrop() {
+        let stats = openRetopo(tool: "strip")
+        // A horizontal strip of 6 quads, 0.1 wide: its top-left corner sits just
+        // above the stroke's start, the next top vertex one segment (1/6 of the
+        // stroke) to the right.
+        drag(from: CGVector(dx: 0.4, dy: 0.5), to: CGVector(dx: 0.6, dy: 0.5))
+        waitFor(stats, "label BEGINSWITH '6 quads · 0 other'", timeout: 10, "strip stroke did not add 6 quads")
+        selectRetopoTool("tweak")
+        let corner = CGVector(dx: 0.4, dy: 0.478)
+
+        // A plain drag moves the corner (the cage overlay changes), not the topology.
+        let before = viewportPixels()
+        drag(from: corner, to: CGVector(dx: 0.47, dy: 0.36))
+        XCTAssertGreaterThan(waitForViewportChange(from: before, threshold: 0.0005), 0.0005,
+                             "the tweak did not move the cage (message: \(statusMessage()))")
+        XCTAssertTrue(stats.label.hasPrefix("6 quads · 0 other"), "a tweak changed the topology: \(stats.label)")
+        XCTAssertTrue(undoButton.isEnabled, "the tweak recorded no cage undo step")
+        undoButton.tap()
+        XCTAssertLessThan(waitForViewportMatch(before), 0.002, "undo did not put the vertex back")
+        XCTAssertTrue(redoButton.isEnabled)
+
+        // Dropped on its neighbour along the top edge, the corner welds there:
+        // the end quad becomes a triangle, and one undo step takes it all back.
+        drag(from: corner, to: CGVector(dx: 0.4 + 0.2 / 6, dy: 0.478))
+        waitFor(stats, "label BEGINSWITH '5 quads · 1 other'", timeout: 10,
+                "dropping the corner on its neighbour did not weld them (message: \(statusMessage()))")
+        undoButton.tap()
+        waitFor(stats, "label BEGINSWITH '6 quads · 0 other'", timeout: 10, "undo did not undo the weld")
+        XCTAssertEqual(vertexCount(), initialVertices, "cage edits touched the document")
+    }
+
+    func testRetopoDeleteRemovesAFaceAndUndoRestoresIt() {
+        let stats = openRetopo(tool: "strip")
+        drag(from: CGVector(dx: 0.4, dy: 0.5), to: CGVector(dx: 0.6, dy: 0.5))
+        waitFor(stats, "label BEGINSWITH '6 quads'", timeout: 10, "strip stroke did not add 6 quads")
+
+        selectRetopoTool("delete")
+        // A tap on the model away from the cage deletes nothing.
+        tap(CGVector(dx: 0.5, dy: 0.3))
+        let message = app.staticTexts["statusMessage"]
+        XCTAssertTrue(message.waitForExistence(timeout: 10), "a tap off the cage reported nothing")
+        XCTAssertEqual(message.label, "Tap on a cage face")
+        XCTAssertTrue(stats.label.hasPrefix("6 quads"), "a tap off the cage deleted a face: \(stats.label)")
+
+        tap(CGVector(dx: 0.5, dy: 0.5))
+        waitFor(stats, "label BEGINSWITH '5 quads'", timeout: 10,
+                "a tap on the strip did not delete a face (message: \(statusMessage()))")
+        undoButton.tap()
+        waitFor(stats, "label BEGINSWITH '6 quads'", timeout: 10, "undo did not restore the deleted face")
+        redoButton.tap()
+        waitFor(stats, "label BEGINSWITH '5 quads'", timeout: 10, "redo did not delete the face again")
+    }
+
+    func testRetopoMirrorXDoublesTheQuads() {
+        let stats = openRetopo(tool: "strip")
+        let mirror = app.switches["mirrorXToggle"]
+        XCTAssertTrue(mirror.waitForExistence(timeout: 10))
+        XCTAssertEqual(mirror.value as? String, "0")
+        // A vertical strip right of the centre line, clear of it.
+        drag(from: CGVector(dx: 0.6, dy: 0.4), to: CGVector(dx: 0.6, dy: 0.6))
+        waitFor(stats, "label BEGINSWITH '6 quads'", timeout: 10, "strip stroke did not add 6 quads")
+
+        mirror.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        waitFor(stats, "label BEGINSWITH '12 quads'", timeout: 10, "Mirror X did not double the quads")
+        XCTAssertFalse(app.staticTexts["retopoMirrorProblems"].exists, "a strip clear of the centre line crosses it")
+        mirror.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        waitFor(stats, "label BEGINSWITH '6 quads'", timeout: 10, "turning Mirror X off did not restore the count")
+    }
+
     func testPrintCheckReportsTheSphereAsPrintable() {
         app.buttons["printCheckButton"].tap()
         let status = app.staticTexts["printStatus"]

@@ -12,6 +12,8 @@
 // - add_quad     four points -> one quad                      (T-02 Quad-pen)
 // - quad_pen_tap single taps -> quads, chained into strips      (T-02 Quad-pen)
 // - insert_loop / insert_loop_around / slide / move_vertex / relax / delete_face (T-03)
+// - tweak        drag one vertex over the surface, welding it on drop  (T-03)
+// - mirrored_x   the cage mirrored across x = 0, welded on the centre line
 //
 // Every edit is one undo step on the cage's own history (undo / redo).
 //
@@ -35,7 +37,32 @@ struct RetopoStats {
     std::size_t vertices = 0, quads = 0, triangles = 0, ngons = 0;
     std::size_t poles = 0;           // interior vertices with valence != 4
     std::size_t boundary_edges = 0;
+    std::size_t mirror_crossing_faces = 0;  // with mirror_x on: faces the mirror could not copy
 };
+
+// Stats of any polygon mesh, counted as RetopoMesh::stats counts the cage.
+RetopoStats retopo_stats(const Mesh& mesh);
+
+// Where the cage's problems are, for an overlay (PRD T-05): poles (interior
+// vertices whose valence is not 4) and the centroids of faces that are not quads.
+struct RetopoProblems {
+    std::vector<Vec3> poles, non_quads;
+};
+RetopoProblems retopo_problems(const Mesh& mesh);
+
+// The mesh plus its mirror image across x = 0. Vertices within `tolerance` of
+// the plane move onto it and are shared by both halves, so a half built up to
+// the centre line closes into one watertight, consistently wound mesh. Faces
+// with corners on both sides of the plane (beyond the tolerance), or lying in
+// it, cannot be mirrored: they are kept once and counted in crossing_faces.
+// The first source_faces faces are the input's (in order), then the mirrored
+// copies, wound the other way so they still face outward.
+struct MirrorResult {
+    Mesh mesh;
+    std::size_t source_faces = 0;
+    std::size_t crossing_faces = 0;
+};
+MirrorResult mirrored_x(const Mesh& mesh, float tolerance);
 
 class RetopoMesh {
 public:
@@ -124,6 +151,44 @@ public:
 
     // Edge (vertex pair) of the current mesh nearest to p.
     std::pair<Index, Index> nearest_edge(Vec3 p) const;
+    // Cage vertex nearest to p within radius (inclusive), or kInvalidIndex.
+    Index nearest_vertex(Vec3 p, float radius) const;
+    // Cage face nearest to p (closest point on its fan triangles) within
+    // radius, or kInvalidIndex.
+    Index nearest_face(Vec3 p, float radius) const;
+
+    // Tweak (T-03): drags one cage vertex, snapped onto the reference.
+    // update_tweak(p) moves it to the surface point nearest p (non-finite p is
+    // ignored). begin..end is one undo step, taken on the first update that
+    // moves the vertex; cancel_tweak restores the cage and the redo history as
+    // they were at begin. end_tweak welds the vertex onto tweak_candidate:
+    // the nearest other vertex within merge_radius (none when merge_radius
+    // <= 0). The weld replaces the vertex by the candidate, removes faces that
+    // collapse below three corners and duplicate faces, and is part of the
+    // drag's undo step. A weld that would make the cage non-manifold, pinch a
+    // face or fold one over (turn its normal against the one it had before
+    // the drag) is refused with an error; the vertex then stays where it was
+    // dropped. Any other edit ends the tweak.
+    Status begin_tweak(Index v);
+    void update_tweak(Vec3 p);
+    Index tweak_candidate(float merge_radius) const;
+    struct TweakEnd {
+        bool moved = false;
+        bool merged = false;
+    };
+    Result<TweakEnd> end_tweak(float merge_radius);
+    void cancel_tweak();
+    bool tweaking() const { return tweak_.has_value(); }
+    Index tweak_vertex() const { return tweak_ ? tweak_->vertex : kInvalidIndex; }
+
+    // Mirror X: when on, output() (what stats, the problem markers and
+    // adoption use) is mirrored_x(mesh(), tolerance); tolerance 0 means
+    // weld_radius. The cage itself stays one-sided.
+    bool mirror_x = false;
+    float mirror_tolerance = 0;
+    MirrorResult mirrored() const;
+    Mesh output() const;
+    RetopoProblems problems() const { return retopo_problems(output()); }
 
     // Inserts an edge loop across the quad ring through edge (a, b), cutting
     // each ring edge at fraction t from the side of `a` (T-03 Insert loop).
@@ -148,9 +213,10 @@ public:
     void move_vertex(Index v, Vec3 p);  // one undo step per call
     // Surface-snapped tangential smoothing; boundary vertices stay put unless asked.
     void relax(int iterations, bool include_boundary = false);
+    // Removes face f and any vertex it leaves unused; one undo step.
     void delete_face(Index f);
 
-    RetopoStats stats() const;
+    RetopoStats stats() const;  // of output(): mirrored when mirror_x is on
 
 private:
     struct PenTap {
@@ -167,13 +233,19 @@ private:
         std::vector<Vec3> origin, positive, negative;  // targets at t = 1 and t = -1
         bool recorded = false;                         // undo step taken (on the first move)
     };
+    struct Tweak {
+        Index vertex = kInvalidIndex;
+        Vec3 origin;                     // where the vertex was at begin
+        bool recorded = false;           // undo step taken (on the first move)
+        std::vector<Snapshot> redo;      // the redo history at begin, for cancel
+    };
 
-    // Records an undo step before an edit, ending the quad-pen chain and any slide.
+    // Records an undo step before an edit, ending the quad-pen chain, any slide and any tweak.
     void checkpoint() { commit({mesh_, last_contour_}); }
     void commit(Snapshot before);
     bool step_history(std::vector<Snapshot>& from, std::vector<Snapshot>& to);
     Status bridge_chains(std::span<const Index> a, std::span<const Index> b, bool closed);
-    Index nearest_vertex(Vec3 p, float radius) const;
+    Status weld(Index from, Index onto, Vec3 from_origin);
     Index add_vertex_welded(Vec3 p);
     void add_face_outward(std::vector<Index> corners);
     void compact();
@@ -184,6 +256,7 @@ private:
     std::vector<PenTap> pen_;
     std::size_t pen_fixed_ = 1;  // leading pending taps whose order is fixed (2 when chaining)
     std::optional<Slide> slide_;
+    std::optional<Tweak> tweak_;
     std::vector<Snapshot> undo_, redo_;
 };
 

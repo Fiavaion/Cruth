@@ -833,3 +833,360 @@ TEST(c_api_insert_loops) {
     cruth_retopo_destroy(retopo);
     cruth_document_destroy(doc);
 }
+
+namespace {
+
+// A cols x rows grid of unit quads on the y = 0 plane from (x0, 0, 0), wound
+// like make_plane (normal +Y), appended to m.
+void add_grid(Mesh& m, float x0, int cols, int rows) {
+    const Index first = Index(m.vertex_count());
+    for (int z = 0; z <= rows; ++z) {
+        for (int x = 0; x <= cols; ++x) m.add_vertex({x0 + float(x), 0.0f, float(z)});
+    }
+    const Index n = Index(cols + 1);
+    for (int z = 0; z < rows; ++z) {
+        for (int x = 0; x < cols; ++x) {
+            const Index i = first + Index(z) * n + Index(x);
+            m.add_face({i, i + n, i + n + 1, i + 1});
+        }
+    }
+}
+
+// Drags vertex v to p in two moves and drops it, welding within merge_radius.
+Result<RetopoMesh::TweakEnd> drag_vertex(RetopoMesh& r, Index v, Vec3 p, float merge_radius) {
+    auto s = r.begin_tweak(v);
+    if (!s) return s.error();
+    r.update_tweak(lerp(r.mesh().positions[v], p, 0.5f));
+    r.update_tweak(p);
+    return r.end_tweak(merge_radius);
+}
+
+}  // namespace
+
+TEST(tweak_drags_a_vertex_as_one_undo_step) {
+    const Mesh ref = make_quad_sphere(4, 1.0f);
+    RetopoMesh r(ref);
+    REQUIRE(r.add_strip(std::vector<Vec3>{{-0.3f, 0, 1}, {0.3f, 0, 1}}, 0.2f, 3).is_ok());
+    const Mesh strip = r.mesh();
+    const Index v = r.nearest_vertex({0.1f, 0.1f, 1}, 1.0f);
+    REQUIRE(v != kInvalidIndex);
+    CHECK(r.nearest_vertex({0.1f, 0.1f, 3}, 0.5f) == kInvalidIndex);  // nothing that close
+
+    // A tweak that never moves records nothing; nor does a non-finite point.
+    REQUIRE(r.begin_tweak(v).is_ok());
+    r.update_tweak({std::nanf(""), 0, 1});
+    auto still = r.end_tweak(0.1f);
+    REQUIRE(still.is_ok());
+    CHECK(!still.value().moved);
+    CHECK(!r.can_redo());
+    CHECK(r.mesh().positions == strip.positions);
+    CHECK(!r.begin_tweak(Index(strip.vertex_count())).is_ok());
+
+    // The vertex follows the drag on the surface.
+    REQUIRE(r.begin_tweak(v).is_ok());
+    CHECK(r.tweaking());
+    for (int i = 1; i <= 5; ++i) r.update_tweak({0.1f + 0.02f * float(i), 0.25f, 1.2f});
+    auto moved = r.end_tweak(0);
+    REQUIRE(moved.is_ok());
+    CHECK(moved.value().moved);
+    CHECK(!moved.value().merged);
+    CHECK(!r.tweaking());
+    CHECK(max_gap(r, ref) < 1e-4);
+    CHECK(distance(r.mesh().positions[v], strip.positions[v]) > 0.05f);
+    CHECK_EQ(r.stats().quads, 3u);
+
+    // One step for the whole drag.
+    const Vec3 dropped = r.mesh().positions[v];
+    REQUIRE(r.undo());
+    CHECK(r.mesh().positions == strip.positions);
+    REQUIRE(r.redo());
+    CHECK(r.mesh().positions[v] == dropped);
+
+    // Cancel puts the cage back and keeps the redo branch it started with.
+    REQUIRE(r.undo());
+    REQUIRE(r.begin_tweak(v).is_ok());
+    r.update_tweak({0.0f, -0.3f, 1.0f});
+    CHECK(!(r.mesh().positions == strip.positions));
+    r.cancel_tweak();
+    CHECK(r.mesh().positions == strip.positions);
+    CHECK(r.can_redo());
+    REQUIRE(r.redo());
+    CHECK(r.mesh().positions[v] == dropped);
+
+    // Another edit ends a tweak in progress, keeping the move as its own step.
+    REQUIRE(r.begin_tweak(v).is_ok());
+    r.update_tweak({0.0f, -0.3f, 1.0f});
+    r.relax(1);
+    CHECK(!r.tweaking());
+    REQUIRE(r.undo());
+    REQUIRE(r.undo());
+    CHECK(r.mesh().positions[v] == dropped);
+}
+
+TEST(tweak_welds_on_drop) {
+    const Mesh ref = make_plane(8, 8.0f);
+    // Two unit quads with a gap: dropping the right one's left corners onto
+    // the left one's right corners joins them along an edge.
+    Mesh start;
+    add_grid(start, 0.0f, 1, 1);   // 0 (0,0) 1 (1,0) 2 (0,1) 3 (1,1)
+    add_grid(start, 1.25f, 1, 1);  // 4 (1.25,0) 5 6 (1.25,1) 7
+    RetopoMesh r(ref, start);
+    REQUIRE(r.begin_tweak(4).is_ok());
+    r.update_tweak({1.05f, 0, 0.02f});
+    CHECK(r.tweak_candidate(0.1f) == 1u);
+    CHECK(r.tweak_candidate(0.01f) == kInvalidIndex);
+    auto first = r.end_tweak(0.1f);
+    REQUIRE(first.is_ok());
+    CHECK(first.value().merged);
+    CHECK_EQ(r.mesh().vertex_count(), 7u);
+    CHECK(r.nearest_vertex({1, 0, 0}, 1e-6f) != kInvalidIndex);  // the target keeps its place
+    const Index right = r.nearest_vertex({1.25f, 0, 1}, 1e-6f);
+    REQUIRE(right != kInvalidIndex);
+    auto second = drag_vertex(r, right, {1.0f, 0, 0.97f}, 0.1f);
+    REQUIRE(second.is_ok());
+    CHECK(second.value().merged);
+    RetopoStats s = r.stats();
+    CHECK_EQ(s.vertices, 6u);
+    CHECK_EQ(s.quads, 2u);
+    CHECK_EQ(s.boundary_edges, 6u);  // one shared edge
+    CHECK(HalfEdgeMesh::build(r.mesh()).is_ok());
+
+    // Each drag and its weld are one undo step.
+    REQUIRE(r.undo());
+    CHECK_EQ(r.mesh().vertex_count(), 7u);
+    CHECK(r.nearest_vertex({1.25f, 0, 1}, 1e-6f) != kInvalidIndex);
+    REQUIRE(r.undo());
+    CHECK_EQ(r.mesh().vertex_count(), 8u);
+    CHECK(!r.can_undo());
+    REQUIRE(r.redo());
+    REQUIRE(r.redo());
+    CHECK_EQ(r.mesh().vertex_count(), 6u);
+
+    // Welding along an edge collapses that corner: the quad becomes a triangle.
+    Mesh strip;
+    add_grid(strip, 0.0f, 2, 1);  // 0 1 2 / 3 4 5
+    RetopoMesh e(ref, strip);
+    auto collapse = drag_vertex(e, 2, {1.03f, 0, 0}, 0.1f);
+    REQUIRE(collapse.is_ok());
+    CHECK(collapse.value().merged);
+    s = e.stats();
+    CHECK_EQ(s.quads, 1u);
+    CHECK_EQ(s.triangles, 1u);
+    CHECK_EQ(s.vertices, 5u);
+
+    // A face that welds onto a copy of another is dropped, not kept twice.
+    Mesh twins;
+    twins.add_vertex({0, 0, 0});
+    twins.add_vertex({0, 0, 1});
+    twins.add_vertex({1, 0, 0});
+    twins.add_vertex({0.05f, 0, 1});
+    twins.add_face({0, 1, 2});
+    twins.add_face({0, 3, 2});
+    RetopoMesh d(ref, twins);
+    auto dup = drag_vertex(d, 3, {0.02f, 0, 1}, 0.1f);
+    REQUIRE(dup.is_ok());
+    CHECK(dup.value().merged);
+    CHECK_EQ(d.mesh().face_count(), 1u);
+    CHECK_EQ(d.mesh().vertex_count(), 3u);
+}
+
+TEST(tweak_refuses_a_weld_that_breaks_the_cage) {
+    const Mesh ref = make_plane(8, 8.0f);
+    // Non-manifold: quads A and B share edge 1-4; quad C touches only vertex 4.
+    // Welding C's free corner 8 onto 1 would give edge 1-4 a third face.
+    Mesh fan;
+    add_grid(fan, 0.0f, 2, 1);        // A (0 3 4 1), B (1 4 5 2)
+    fan.add_vertex({1.0f, 0, 2.0f});  // 6
+    fan.add_vertex({0.0f, 0, 2.0f});  // 7
+    fan.add_vertex({0.5f, 0, 0.3f});  // 8
+    fan.add_face({8, 4, 6, 7});       // C
+    REQUIRE(HalfEdgeMesh::build(fan).is_ok());
+    RetopoMesh r(ref, fan);
+    auto bad = drag_vertex(r, 8, {0.97f, 0, 0.02f}, 0.1f);
+    REQUIRE(!bad.is_ok());
+    CHECK(bad.error().message.find("non-manifold") != std::string::npos);
+    // The vertex stays where it was dropped, and that drop is one undo step.
+    CHECK_EQ(r.mesh().vertex_count(), 9u);
+    CHECK(distance(r.mesh().positions[8], Vec3{0.97f, 0, 0.02f}) < 1e-5f);
+    REQUIRE(r.undo());
+    CHECK(r.mesh().positions == fan.positions);
+    CHECK(!r.can_undo());
+
+    // Fold: corner 2 of B dragged over A onto 0 would turn B inside out.
+    Mesh strip;
+    add_grid(strip, 0.0f, 2, 1);
+    RetopoMesh f(ref, strip);
+    auto fold = drag_vertex(f, 2, {0.03f, 0, 0.02f}, 0.1f);
+    REQUIRE(!fold.is_ok());
+    CHECK(fold.error().message.find("fold") != std::string::npos);
+    CHECK_EQ(f.mesh().vertex_count(), 6u);
+    CHECK(distance(f.mesh().positions[2], Vec3{0.03f, 0, 0.02f}) < 1e-5f);
+    REQUIRE(f.undo());
+    CHECK(f.mesh().positions == strip.positions);
+}
+
+TEST(delete_face_removes_the_face_and_its_orphans) {
+    const Mesh ref = make_plane(8, 8.0f);
+    Mesh strip;
+    add_grid(strip, 0.0f, 2, 1);
+    RetopoMesh r(ref, strip);
+    CHECK(r.nearest_face({1.5f, 0.1f, 0.5f}, 0.2f) == 1u);
+    CHECK(r.nearest_face({0.25f, 0, 0.5f}, 0.2f) == 0u);
+    CHECK(r.nearest_face({5.0f, 0, 0.5f}, 0.2f) == kInvalidIndex);
+    r.delete_face(r.nearest_face({1.5f, 0, 0.5f}, 0.2f));
+    CHECK_EQ(r.mesh().face_count(), 1u);
+    CHECK_EQ(r.mesh().vertex_count(), 4u);  // the far corners went with it
+    REQUIRE(r.undo());
+    CHECK_EQ(r.mesh().face_count(), 2u);
+    CHECK_EQ(r.mesh().vertex_count(), 6u);
+    REQUIRE(r.redo());
+    CHECK_EQ(r.mesh().face_count(), 1u);
+}
+
+TEST(mirror_x_welds_a_half_sphere_shut) {
+    // The +x half of a level-2 quad sphere, its centre-line vertices nudged off
+    // the plane by less than the tolerance.
+    const Mesh sphere = make_quad_sphere(2, 1.0f);
+    Mesh half;
+    half.positions = sphere.positions;
+    for (std::size_t f = 0; f < sphere.face_count(); ++f) {
+        bool right = true;
+        for (Index v : sphere.face(f)) right = right && sphere.positions[v].x > -1e-6f;
+        if (right) half.add_face(sphere.face(f));
+    }
+    for (Index v = 0; v < half.vertex_count(); ++v) {
+        if (std::abs(half.positions[v].x) < 1e-6f) half.positions[v].x = (v % 2 ? 3e-4f : -3e-4f);
+    }
+    RetopoMesh r(sphere, half);
+    CHECK(r.stats().boundary_edges > 0u);
+    const MirrorResult m = mirrored_x(r.mesh(), 1e-3f);
+    CHECK_EQ(m.crossing_faces, 0u);
+    CHECK_EQ(m.source_faces, half.face_count());
+    CHECK_EQ(m.mesh.face_count(), sphere.face_count());
+    // Watertight and consistently wound: every half-edge has a twin.
+    auto he = HalfEdgeMesh::build(m.mesh);
+    REQUIRE(he.is_ok());
+    for (const auto& h : he.value().half_edges) CHECK(h.twin != kInvalidIndex);
+    // Outward everywhere, the mirrored half included.
+    for (std::size_t f = 0; f < m.mesh.face_count(); ++f) CHECK(dot(m.mesh.face_normal(f), m.mesh.face_centroid(f)) > 0);
+    const RetopoStats s = retopo_stats(m.mesh);
+    CHECK_EQ(s.boundary_edges, 0u);
+    CHECK_EQ(s.quads, sphere.face_count());
+    CHECK_EQ(s.poles, 8u);
+
+    // Through RetopoMesh: stats and output follow the toggle; the cage stays one-sided.
+    r.mirror_x = true;
+    r.mirror_tolerance = 1e-3f;
+    CHECK_EQ(r.stats().quads, sphere.face_count());
+    CHECK_EQ(r.stats().boundary_edges, 0u);
+    CHECK_EQ(r.output().face_count(), sphere.face_count());
+    CHECK_EQ(r.mesh().face_count(), half.face_count());
+    // A tolerance too small to reach the nudged vertices leaves a seam of crossing faces.
+    r.mirror_tolerance = 1e-5f;
+    CHECK(r.stats().mirror_crossing_faces > 0u);
+    r.mirror_x = false;
+    CHECK_EQ(r.stats().mirror_crossing_faces, 0u);
+
+    // Faces across the plane or in it are reported and kept once, not copied.
+    Mesh across;
+    across.add_vertex({-0.5f, 0, 0});
+    across.add_vertex({-0.5f, 0, 1});
+    across.add_vertex({0.5f, 0, 1});
+    across.add_vertex({0.5f, 0, 0});
+    across.add_face({0, 1, 2, 3});
+    across.add_vertex({0, 1, 0});
+    across.add_vertex({0, 1, 1});
+    across.add_vertex({0, 2, 1});
+    across.add_face({4, 5, 6});
+    const MirrorResult c = mirrored_x(across, 1e-3f);
+    CHECK_EQ(c.crossing_faces, 2u);
+    CHECK_EQ(c.mesh.face_count(), 2u);
+}
+
+TEST(problem_markers_find_poles_and_non_quads) {
+    // A level-1 quad sphere: its 8 cube corners are valence-3 poles.
+    const Mesh cube = make_quad_sphere(1, 1.0f);
+    RetopoProblems p = retopo_problems(cube);
+    CHECK_EQ(p.poles.size(), 8u);
+    CHECK_EQ(p.non_quads.size(), 0u);
+    for (const Vec3& q : p.poles) CHECK_NEAR(std::abs(q.x), std::abs(q.y), 1e-5);
+
+    // A fan of six triangles: one valence-6 pole at its centre; the rim is border, never a pole.
+    Mesh fan;
+    fan.add_vertex({0, 0, 0});
+    for (int i = 0; i < 6; ++i) {
+        const float t = 6.2831853f * float(i) / 6.0f;
+        fan.add_vertex({std::cos(t), 0, std::sin(t)});
+    }
+    for (Index i = 0; i < 6; ++i) fan.add_face({0, 1 + (i + 1) % 6, 1 + i});
+    p = retopo_problems(fan);
+    REQUIRE(p.poles.size() == 1u);
+    CHECK_NEAR(length(p.poles[0]), 0.0, 1e-6);
+    CHECK_EQ(p.non_quads.size(), 6u);
+    CHECK_EQ(retopo_stats(fan).poles, 1u);
+    RetopoMesh r(make_plane(8, 8.0f), fan);
+    CHECK_EQ(r.problems().non_quads.size(), 6u);
+}
+
+TEST(c_api_tweak_delete_mirror_and_markers) {
+    CruthDocument* doc = nullptr;
+    REQUIRE(cruth_document_create_sphere(4, 1.0f, &doc) == CRUTH_OK);
+    CruthRetopo* retopo = nullptr;
+    REQUIRE(cruth_retopo_begin(doc, &retopo) == CRUTH_OK);
+    // A strip down the +x side, clear of the centre line.
+    const CruthVec3 stroke[2] = {{0.5f, -0.4f, 0.9f}, {0.5f, 0.4f, 0.9f}};
+    REQUIRE(cruth_retopo_add_strip(retopo, stroke, 2, 0.2f, 4) == CRUTH_OK);
+    CHECK_EQ(cruth_retopo_stats(retopo).quads, 4u);
+
+    uint32_t v = 0;
+    CruthVec3 at{};
+    CHECK(!cruth_retopo_nearest_vertex(retopo, {0, 0, 5}, 0.5f, &v, &at));
+    CHECK(!cruth_retopo_nearest_vertex(retopo, {0, 0, 5}, 0.5f, nullptr, nullptr));
+    REQUIRE(cruth_retopo_nearest_vertex(retopo, {0.4f, 0.4f, 0.9f}, 0.5f, &v, &at));
+    CHECK(cruth_retopo_tweak_begin(retopo, 9999) == CRUTH_ERROR_INVALID_ARGUMENT);
+    REQUIRE(cruth_retopo_tweak_begin(retopo, v) == CRUTH_OK);
+    cruth_retopo_tweak_update(retopo, {at.x - 0.05f, at.y + 0.05f, at.z});
+    CHECK(!cruth_retopo_tweak_candidate(retopo, 0.01f, nullptr));
+    bool merged = true;
+    CHECK(cruth_retopo_tweak_end(retopo, 0.01f, &merged) == CRUTH_OK);
+    CHECK(!merged);
+    CHECK(cruth_retopo_can_undo(retopo));
+    CHECK_EQ(cruth_retopo_stats(retopo).quads, 4u);
+    CHECK(cruth_retopo_tweak_end(retopo, 0.01f, nullptr) == CRUTH_OK);  // no tweak: nothing to do
+    cruth_retopo_tweak_cancel(retopo);
+
+    // Mirror X doubles the strip; its mirrored edges and markers come with it.
+    CHECK(!cruth_retopo_mirror_x(retopo));
+    const size_t edges = cruth_retopo_copy_edges(retopo, nullptr, 0);
+    CHECK_EQ(cruth_retopo_copy_mirror_edges(retopo, nullptr, 0), 0u);
+    cruth_retopo_set_mirror_x(retopo, true, 0);
+    CHECK(cruth_retopo_mirror_x(retopo));
+    const CruthRetopoStats s = cruth_retopo_stats(retopo);
+    CHECK_EQ(s.quads, 8u);
+    CHECK_EQ(s.mirror_crossing_faces, 0u);
+    CHECK_EQ(cruth_retopo_copy_mirror_edges(retopo, nullptr, 0), edges);
+    std::vector<float> mirror(edges * 6);
+    CHECK_EQ(cruth_retopo_copy_mirror_edges(retopo, mirror.data(), mirror.size()), edges);
+    for (std::size_t i = 0; i < mirror.size(); i += 3) CHECK(mirror[i] < 0);
+    CHECK_EQ(cruth_retopo_copy_edges(retopo, nullptr, 0), edges);  // the cage itself is unchanged
+    CHECK_EQ(cruth_retopo_copy_poles(retopo, nullptr, 0), 0u);
+    CHECK_EQ(cruth_retopo_copy_non_quads(retopo, nullptr, 0), 0u);
+
+    // Delete a face by a point on it; a point off the cage deletes nothing.
+    CHECK(cruth_retopo_delete_face_near(retopo, {-0.5f, 0, 0.9f}, 0.05f) == CRUTH_ERROR_INVALID_ARGUMENT);
+    CHECK(cruth_retopo_delete_face_near(retopo, {0.5f, 0.0f, 0.866f}, 0.1f) == CRUTH_OK);
+    CHECK_EQ(cruth_retopo_stats(retopo).quads, 6u);  // mirrored: one face gone on each side
+    CHECK(cruth_retopo_undo(retopo));
+    CHECK_EQ(cruth_retopo_stats(retopo).quads, 8u);
+
+    // Apply takes the mirrored cage.
+    CHECK(cruth_retopo_apply(retopo, doc, 0) == CRUTH_OK);
+    CHECK_EQ(cruth_document_triangle_count(doc), 16u);
+    CruthVec3 none[1] = {};
+    CHECK_EQ(cruth_retopo_copy_poles(nullptr, none, 1), 0u);
+    CHECK(cruth_retopo_delete_face_near(nullptr, {0, 0, 0}, 1) == CRUTH_ERROR_INVALID_ARGUMENT);
+    cruth_retopo_set_mirror_x(nullptr, true, 0);
+    cruth_retopo_tweak_update(nullptr, {0, 0, 0});
+    cruth_retopo_destroy(retopo);
+    cruth_document_destroy(doc);
+}

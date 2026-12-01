@@ -539,14 +539,29 @@ struct RetopoPanel: View {
             case .loopAround:
                 Text("Draw round a feature over the cage to loop around it.")
                     .font(.footnote).foregroundStyle(.secondary)
+            case .tweak:
+                Text("Drag a cage vertex to move it; drop it on another to weld them.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            case .delete:
+                Text("Tap a cage face to delete it.").font(.footnote).foregroundStyle(.secondary)
             }
             Toggle("Draw with Finger", isOn: $session.fingerSculpting)
                 .accessibilityIdentifier("fingerDrawingToggle")
+            Toggle("Mirror X", isOn: $session.mirrorX)
+                .accessibilityHint("Build one side; the cage is mirrored across the centre line")
+                .accessibilityIdentifier("mirrorXToggle")
             let s = session.retopoStats
             Text("\(s.quads) quads · \(s.triangles + s.ngons) other · \(s.poles) poles")
                 .font(.footnote)
                 .monospacedDigit()
                 .accessibilityIdentifier("retopoStats")
+            if session.mirrorX, s.mirror_crossing_faces > 0 {
+                Text(s.mirror_crossing_faces == 1 ? "1 face crosses the centre line"
+                                                  : "\(s.mirror_crossing_faces) faces cross the centre line")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("retopoMirrorProblems")
+            }
             HStack {
                 Button("Relax") { session.relaxRetopo() }
                 Spacer()
@@ -567,7 +582,7 @@ struct RetopoPanel: View {
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    /// Six tools are too wide for one segmented control, so they sit in a
+    /// Eight tools are too wide for one segmented control, so they sit in a
     /// two-column grid of buttons, each with a stable identifier.
     private var toolPicker: some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {

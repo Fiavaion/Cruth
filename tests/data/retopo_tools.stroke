@@ -57,4 +57,13 @@ retopo-undo
 retopo-redo
 insert-loop 0 -0.1 1 0.5
 
+# Tweak a vertex of the bottom contour, delete a face between the loops, undo
+# both; Mirror X reports the loops round the middle as crossing the centre line.
+tweak 0 -0.4 0.92 0.05 -0.45 0.89
+delete-face 0 -0.3 0.954
+retopo-undo
+retopo-undo
+mirror on
+mirror off
+
 retopo-apply 1
