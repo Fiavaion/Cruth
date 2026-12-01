@@ -120,6 +120,7 @@ CruthStatus cruth_document_create_sphere(int32_t levels, float radius, CruthDocu
  * keeps its box shape under sculpting and subdivision. */
 CruthStatus cruth_document_create_cube(int32_t divisions, float size, CruthDocument** out);
 CruthStatus cruth_document_create_plane(int32_t divisions, float size, CruthDocument** out);
+/* OBJ, STL and PLY by extension; a .cruth project opens as its document (see Projects). */
 CruthStatus cruth_document_load(const char* path, CruthDocument** out);
 CruthStatus cruth_document_save(const CruthDocument* doc, const char* path);
 void cruth_document_destroy(CruthDocument* doc);
@@ -173,6 +174,7 @@ int32_t cruth_document_level_count(const CruthDocument* doc);
 int32_t cruth_document_level(const CruthDocument* doc);
 CruthStatus cruth_document_set_level(CruthDocument* doc, int32_t level);
 void cruth_document_set_base_locked(CruthDocument* doc, bool locked);
+bool cruth_document_base_locked(const CruthDocument* doc);
 
 /* Topology commands (each resets multires) --------------------------------- */
 
@@ -489,6 +491,63 @@ CruthStatus cruth_bake_copy_rgba8(const CruthBake* bake, uint32_t map, int32_t t
  * <name>_<map>.<1001 + tile>.<ext>. file_count is nullable. */
 CruthStatus cruth_bake_export(const CruthBake* bake, const char* directory, const char* name, uint64_t* file_count);
 void cruth_bake_destroy(CruthBake* bake);
+
+/* Projects (.cruth, PRD L-04) ------------------------------------------------
+ *
+ * A project file keeps the whole session: every multires level bit-exactly,
+ * the current level, the base lock, the mask, seams and UVs (with the stale
+ * flag and unwrap stats), guide strokes and a retopology cage in progress
+ * (with its quad-pen taps and Mirror X setting). Not kept: undo history and
+ * bake results; a document made from a project starts with an empty history.
+ * cruth_document_load also opens .cruth files (the document only).
+ *
+ * Threading: cruth_project_capture runs on the document's thread and is cheap:
+ * the multires stack is shared with the document's undo history, not copied
+ * (only the current level's positions, when strokes there are not yet folded
+ * in, and the mask are copied). A CruthProject is immutable and independent of
+ * the document and the cage, so cruth_project_save, the guide readers and
+ * cruth_project_make_document may run on any thread (e.g. an autosave queue)
+ * while editing goes on. cruth_project_make_retopo reads the document, so it
+ * runs on the document's thread. */
+
+typedef struct CruthProject CruthProject;
+
+/* Captures doc plus guide strokes (laid out as in CruthQuadRemeshOptions;
+ * guide_points and guide_stroke_sizes may be NULL when guide_stroke_count is 0)
+ * and an optional cage (retopo NULL: none). A stroke in progress is included
+ * as far as it got. On success *out owns the capture. */
+CruthStatus cruth_project_capture(const CruthDocument* doc, const CruthVec3* guide_points,
+                                  const uint32_t* guide_stroke_sizes, uint32_t guide_stroke_count,
+                                  const CruthRetopo* retopo, CruthProject** out);
+/* Writes a .cruth file atomically (a temp file beside path, flushed, then
+ * renamed over it), so a crash mid-write leaves any previous file intact. */
+CruthStatus cruth_project_save(const CruthProject* project, const char* path);
+/* Reads a .cruth file. A truncated, damaged or hostile file gives
+ * CRUTH_ERROR_PARSE; one from a newer major format version, or that is not a
+ * project, gives CRUTH_ERROR_UNSUPPORTED_FORMAT; cruth_last_error says why. */
+CruthStatus cruth_project_load(const char* path, CruthProject** out);
+void cruth_project_destroy(CruthProject* project);
+
+/* A new document from the project (current level, mask, seams, UVs, base lock
+ * as saved), with an empty undo history. May be called more than once. */
+CruthStatus cruth_project_make_document(const CruthProject* project, CruthDocument** out);
+int32_t cruth_project_level_count(const CruthProject* project);
+int32_t cruth_project_level(const CruthProject* project);
+
+uint32_t cruth_project_guide_stroke_count(const CruthProject* project);
+/* Total guide points over all strokes. */
+size_t cruth_project_guide_point_count(const CruthProject* project);
+/* Writes every stroke's points, concatenated, and each stroke's point count.
+ * CRUTH_ERROR_INVALID_ARGUMENT (nothing written) when a capacity is too small;
+ * pointers may be NULL when the corresponding count is 0. */
+CruthStatus cruth_project_copy_guides(const CruthProject* project, CruthVec3* points, size_t point_capacity,
+                                      uint32_t* stroke_sizes, size_t size_capacity);
+
+bool cruth_project_has_retopo(const CruthProject* project);
+/* Reopens the saved cage over doc's most detailed level (doc should be the
+ * document made from this project), with its quad-pen taps and Mirror X
+ * setting and an empty cage history. No cage: CRUTH_ERROR_INVALID_ARGUMENT. */
+CruthStatus cruth_project_make_retopo(const CruthProject* project, CruthDocument* doc, CruthRetopo** out);
 
 /* Print -------------------------------------------------------------------- */
 

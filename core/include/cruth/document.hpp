@@ -83,11 +83,53 @@ struct SeamEdit {
 
 class Document {
 public:
+    // Seams and UVs of the base level, shared immutably between the document,
+    // its undo history and captures.
+    struct UvState {
+        std::vector<MeshEdge> seams;  // sorted, a < b, base vertex ids
+        std::optional<UVSet> uv;
+        UnwrapStats stats;
+        bool stale = false;
+    };
+
+    // Everything a project file keeps of a document (project.hpp), taken
+    // without copying the multires stack: the stack is shared with the
+    // document and its undo history, and the document copies it before it next
+    // changes it (copy on write). Only the current level's positions (when
+    // strokes there are not yet folded into the stack) and the mask are
+    // copied. A capture is immutable and independent of the document, so it
+    // can be read on another thread while editing goes on.
+    struct Capture {
+        std::shared_ptr<const MultiresStack> stack;
+        int level = 0;
+        bool base_locked = false;
+        std::shared_ptr<const UvState> uv;  // nullptr: no seams, no UVs
+        // The current level's positions when they differ from the stack's
+        // (strokes not folded in yet); empty otherwise.
+        std::vector<Vec3> pending;
+        std::vector<float> mask;  // per current-level vertex; empty when nothing is masked
+    };
+
     Document();
     explicit Document(Mesh mesh);
 
+    // Meshes (OBJ, STL, PLY) and projects (.cruth: the whole document, see project.hpp).
     static Result<std::unique_ptr<Document>> load(const std::string& path);
-    Status save(const std::string& path) const;
+    Status save(const std::string& path) const;  // a .cruth path saves the whole document
+
+    // A capture of the document as it is now, strokes in progress included as
+    // far as they got. Costs a comparison of the current level's positions,
+    // plus copies of them and of the mask when needed.
+    Capture capture() const;
+    // A new document from a capture (or a loaded project), with an empty undo
+    // history. Shares the capture's stack until it first edits it.
+    static Result<std::unique_ptr<Document>> from_capture(const Capture& capture);
+    // The capture's stack with its pending positions folded in, as the
+    // document would fold them (copies the stack only when there are some).
+    static std::shared_ptr<const MultiresStack> folded_stack(const Capture& capture);
+    // Every shared stack is made here, so the document may edit one it owns
+    // alone in place (copy on write) without casting away a const object.
+    static std::shared_ptr<const MultiresStack> share_stack(MultiresStack stack);
 
     // The mesh being edited: the current multires level.
     const Mesh& mesh() const { return mesh_; }
@@ -109,11 +151,12 @@ public:
 
     // Multires (PRD S-01).
     int level() const { return level_; }
-    int level_count() const { return multires_.level_count(); }
+    int level_count() const { return stack_->level_count(); }
     Status subdivide(int levels = 1);  // adds levels on top and moves there
     Status set_level(int level);
-    bool base_locked() const { return multires_.base_locked(); }
-    void set_base_locked(bool locked) { multires_.set_base_locked(locked); }
+    // A setting of the document, not part of the undo history.
+    bool base_locked() const { return base_locked_; }
+    void set_base_locked(bool locked) { base_locked_ = locked; }
 
     // Topology commands; each replaces the object and resets multires.
     Result<VoxelRemeshStats> voxel_remesh(const VoxelRemeshOptions& options);
@@ -142,7 +185,7 @@ public:
     const Mesh& base_mesh();
     // Level 0 for display, without folding anything in: live while sculpting
     // at level 0; while at a higher level, strokes there reach it on the next command.
-    const Mesh& base_view() const { return level_ == 0 ? mesh_ : multires_.level(0); }
+    const Mesh& base_view() const { return level_ == 0 ? mesh_ : stack_->level(0); }
     const std::vector<MeshEdge>& seams() const;  // sorted, a < b, base vertex ids
     const UVSet* base_uv() const;               // nullptr before the first unwrap
     bool uv_stale() const;
@@ -195,18 +238,12 @@ public:
     const BvhUpdates& bvh_updates() const { return bvh_updates_; }
 
 private:
-    struct UvState {
-        std::vector<MeshEdge> seams;
-        std::optional<UVSet> uv;
-        UnwrapStats stats;
-        bool stale = false;
-    };
     using UvSnapshot = std::shared_ptr<const UvState>;  // nullptr: no seams, no UVs
     struct UvSwap {
         UvSnapshot before, after;
     };
     struct State {
-        MultiresStack stack;
+        std::shared_ptr<const MultiresStack> stack;  // from share_stack
         int level = 0;
         UvSnapshot uv;
     };
@@ -230,8 +267,11 @@ private:
     void apply_uv_state(UvState next, std::string label);
     Result<SeamEdit> edit_seams(std::span<const MeshEdge> edges, bool erase, std::string label);
     const TriangleBVH& base_bvh();
+    // The stack, copied first when anything else (history, a capture) shares it.
+    MultiresStack& edit_stack();
 
-    MultiresStack multires_;
+    std::shared_ptr<MultiresStack> stack_;  // shared with history entries and captures
+    bool base_locked_ = false;
     int level_ = 0;
     Mesh mesh_;
     Sculptor sculptor_;

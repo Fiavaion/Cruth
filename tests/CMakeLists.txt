@@ -6,6 +6,7 @@ add_executable(cruth_tests
   test_texture.cpp
   test_retopo.cpp
   test_uv_stage.cpp
+  test_project.cpp
   c_header_check.c
 )
 target_link_libraries(cruth_tests PRIVATE Cruth::core cruth_warnings)

@@ -2,11 +2,13 @@
 #include "cruth/document.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 
 #include "cruth/bake.hpp"
 #include "cruth/mesh_io.hpp"
 #include "cruth/primitives.hpp"
+#include "cruth/project.hpp"
 #include "cruth/reproject.hpp"
 #include "cruth/uv.hpp"
 
@@ -33,15 +35,87 @@ const char* brush_name(BrushType type) {
 
 Document::Document() : Document(make_quad_sphere(5, 1.0f)) {}
 
-Document::Document(Mesh mesh) : multires_(mesh), mesh_(std::move(mesh)), sculptor_(mesh_) {}
+Document::Document(Mesh mesh)
+    : stack_(std::make_shared<MultiresStack>(mesh)), mesh_(std::move(mesh)), sculptor_(mesh_) {}
+
+std::shared_ptr<const MultiresStack> Document::share_stack(MultiresStack stack) {
+    return std::make_shared<MultiresStack>(std::move(stack));
+}
+
+MultiresStack& Document::edit_stack() {
+    if (stack_.use_count() > 1) {
+        stack_ = std::make_shared<MultiresStack>(*stack_);
+    } else {
+        // Sole owner: a capture read on another thread has been released. The
+        // fence orders that thread's reads before the edits that follow.
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+    cached_snapshot_.reset();
+    return *stack_;
+}
+
+Document::Capture Document::capture() const {
+    Capture c;
+    c.stack = stack_;
+    c.level = level_;
+    c.base_locked = base_locked_;
+    c.uv = uv_;
+    if (stack_->level(level_).positions != mesh_.positions) c.pending = mesh_.positions;
+    const auto& mask = sculptor_.mask();
+    if (std::any_of(mask.begin(), mask.end(), [](float m) { return m != 0.0f; })) c.mask = mask;
+    return c;
+}
+
+std::shared_ptr<const MultiresStack> Document::folded_stack(const Capture& capture) {
+    if (capture.pending.empty()) return capture.stack;
+    MultiresStack folded = *capture.stack;
+    folded.set_base_locked(capture.base_locked);
+    folded.set_positions(capture.level, capture.pending);  // as commit_level folds them
+    return share_stack(std::move(folded));
+}
+
+Result<std::unique_ptr<Document>> Document::from_capture(const Capture& capture) {
+    if (!capture.stack || capture.stack->level_count() < 1) return Error{ErrorCode::InvalidArgument, "capture has no levels"};
+    if (capture.level < 0 || capture.level >= capture.stack->level_count()) {
+        return Error{ErrorCode::InvalidArgument, "capture level out of range"};
+    }
+    if (!capture.pending.empty() && capture.pending.size() != capture.stack->level(capture.level).vertex_count()) {
+        return Error{ErrorCode::InvalidArgument, "capture positions do not match the current level"};
+    }
+    std::shared_ptr<const MultiresStack> stack = folded_stack(capture);
+    const Mesh& current = stack->level(capture.level);
+    if (!capture.mask.empty() && capture.mask.size() != current.vertex_count()) {
+        return Error{ErrorCode::InvalidArgument, "mask does not match the current level"};
+    }
+    if (capture.uv && capture.uv->uv && !capture.uv->uv->matches(stack->level(0))) {
+        return Error{ErrorCode::InvalidArgument, "UVs do not match the base level"};
+    }
+    auto doc = std::make_unique<Document>(current);
+    // Every shared stack comes from share_stack (a non-const object), so the
+    // document may edit it in place once it is the only owner.
+    doc->stack_ = std::const_pointer_cast<MultiresStack>(std::move(stack));
+    doc->level_ = capture.level;
+    doc->base_locked_ = capture.base_locked;
+    doc->uv_ = capture.uv;
+    if (!capture.mask.empty()) doc->sculptor_.mask() = capture.mask;
+    return doc;
+}
 
 Result<std::unique_ptr<Document>> Document::load(const std::string& path) {
+    if (is_project_path(path)) {
+        auto project = load_project(path);
+        if (!project) return project.error();
+        return from_capture(project.value().document);
+    }
     auto mesh = load_mesh(path);
     if (!mesh) return mesh.error();
     return std::make_unique<Document>(std::move(mesh).value());
 }
 
-Status Document::save(const std::string& path) const { return save_mesh(mesh_, path); }
+Status Document::save(const std::string& path) const {
+    if (is_project_path(path)) return save_project(ProjectSnapshot{capture(), {}, {}}, path);
+    return save_mesh(mesh_, path);
+}
 
 void Document::push(Entry entry) {
     history_.resize(cursor_);  // drop the redo branch
@@ -53,26 +127,26 @@ void Document::push(Entry entry) {
 // Folds strokes made at the current level into the multires stack.
 void Document::commit_level() {
     if (in_stroke()) end_stroke();
-    const auto& stored = multires_.level(level_).positions;
-    if (stored != mesh_.positions) {
-        multires_.set_positions(level_, mesh_.positions);
-        cached_snapshot_.reset();
+    if (stack_->level(level_).positions != mesh_.positions) {
+        MultiresStack& stack = edit_stack();
+        stack.set_base_locked(base_locked_);
+        stack.set_positions(level_, mesh_.positions);
     }
 }
 
 Document::Snapshot Document::snapshot() {
     commit_level();
-    if (!cached_snapshot_) cached_snapshot_ = std::make_shared<const State>(State{multires_, level_, uv_});
+    if (!cached_snapshot_) cached_snapshot_ = std::make_shared<const State>(State{stack_, level_, uv_});
     return cached_snapshot_;
 }
 
 void Document::restore(const Snapshot& state) {
-    multires_ = state->stack;
+    stack_ = std::const_pointer_cast<MultiresStack>(state->stack);  // from share_stack
     level_ = state->level;
     uv_ = state->uv;
     ++uv_revision_;
     cached_snapshot_ = state;
-    mesh_ = multires_.level(level_);
+    mesh_ = stack_->level(level_);
     sculptor_.rebuild();
     sculptor_.clear_mask();  // vertex ids changed, so the old mask is meaningless
     ++topology_revision_;
@@ -86,8 +160,7 @@ void Document::apply_state(State state, std::string label) {
 }
 
 void Document::set_mesh(Mesh mesh, std::string label) {
-    State next{MultiresStack(std::move(mesh)), 0, nullptr};  // new topology: no seams, no UVs
-    next.stack.set_base_locked(multires_.base_locked());
+    State next{share_stack(MultiresStack(std::move(mesh))), 0, nullptr};  // new topology: no seams, no UVs
     apply_state(std::move(next), std::move(label));
 }
 
@@ -108,13 +181,14 @@ void Document::end_stroke() {
 Status Document::subdivide(int levels) {
     if (levels < 1) return Error{ErrorCode::InvalidArgument, "levels must be >= 1"};
     commit_level();
-    State next{multires_, 0, uv_};  // level 0 keeps its topology, so seams and UVs stay
+    MultiresStack stack = *stack_;
     for (int i = 0; i < levels; ++i) {
-        auto status = next.stack.add_level();
+        auto status = stack.add_level();
         if (!status) return status;
     }
-    next.level = next.stack.top();
-    apply_state(std::move(next), "Subdivide");
+    const int top = stack.top();
+    // Level 0 keeps its topology, so seams and UVs stay.
+    apply_state(State{share_stack(std::move(stack)), top, uv_}, "Subdivide");
     return Status::ok();
 }
 
@@ -122,8 +196,7 @@ Status Document::set_level(int level) {
     if (level < 0 || level >= level_count()) return Error{ErrorCode::InvalidArgument, "no such multires level"};
     if (level == level_) return Status::ok();
     commit_level();
-    State next{multires_, level, uv_};
-    apply_state(std::move(next), "Level " + std::to_string(level));
+    apply_state(State{stack_, level, uv_}, "Level " + std::to_string(level));
     return Status::ok();
 }
 
@@ -141,26 +214,24 @@ Status Document::replace_keeping_detail(Mesh low, int detail_levels, std::string
         return Error{ErrorCode::InvalidArgument, "detail levels must be 0.." + std::to_string(MultiresStack::kMaxLevels - 1)};
     }
     commit_level();
-    const Mesh& sculpt = multires_.level(multires_.top());
-    State next{MultiresStack(std::move(low)), 0, nullptr};  // new topology: no seams, no UVs
-    next.stack.set_base_locked(multires_.base_locked());
+    const Mesh& sculpt = stack_->level(stack_->top());
+    MultiresStack stack(std::move(low));  // new topology: no seams, no UVs
     if (detail_levels > 0) {
         for (int i = 0; i < detail_levels; ++i) {
-            auto added = next.stack.add_level();
+            auto added = stack.add_level();
             if (!added) return added;
         }
         // Project the finest level onto the old sculpt. The base stays as
-        // given; the levels in between follow by restriction.
-        Mesh top = next.stack.level(next.stack.top());
+        // given; the levels in between follow by restriction (commit_level
+        // sets the document's lock before any later fold).
+        Mesh top = stack.level(stack.top());
         const TriangleBVH target(sculpt);
         project_onto(top, target, 0.05f * length(sculpt.bounds().size()));
-        const bool locked = next.stack.base_locked();
-        next.stack.set_base_locked(true);
-        next.stack.set_positions(next.stack.top(), top.positions);
-        next.stack.set_base_locked(locked);
-        next.level = next.stack.top();
+        stack.set_base_locked(true);
+        stack.set_positions(stack.top(), top.positions);
     }
-    apply_state(std::move(next), std::move(label));
+    const int level = stack.top();
+    apply_state(State{share_stack(std::move(stack)), level, nullptr}, std::move(label));
     return Status::ok();
 }
 
@@ -168,7 +239,7 @@ Result<QuadRemeshStats> Document::quad_remesh(const QuadRemeshOptions& options, 
     commit_level();
     QuadRemeshStats stats;
     // Remesh the most detailed level so fine forms guide the field.
-    auto result = cruth::quad_remesh(multires_.level(multires_.top()), options, &stats);
+    auto result = cruth::quad_remesh(stack_->level(stack_->top()), options, &stats);
     if (!result) return result.error();
     auto s = replace_keeping_detail(std::move(result).value(), detail_levels, "Quad remesh");
     if (!s) return s.error();
@@ -177,7 +248,7 @@ Result<QuadRemeshStats> Document::quad_remesh(const QuadRemeshOptions& options, 
 
 const Mesh& Document::sculpt_reference() {
     commit_level();
-    return multires_.level(multires_.top());
+    return stack_->level(stack_->top());
 }
 
 Status Document::adopt_retopology(Mesh low, int detail_levels, std::string label) {
@@ -244,7 +315,7 @@ Result<std::vector<std::string>> write_baked_asset(const BakedAsset& asset, cons
 
 Result<GameAssetReport> Document::export_game_asset(const std::string& directory, const GameAssetOptions& options) {
     commit_level();
-    const Mesh& high = multires_.level(multires_.top());
+    const Mesh& high = stack_->level(stack_->top());
     DecimateOptions d;
     d.target_triangles = std::max<std::size_t>(options.target_triangles, 16);
     Mesh low = high.triangle_count() > d.target_triangles ? cruth::decimate(high, d) : high;
@@ -278,7 +349,7 @@ Result<GameAssetReport> Document::export_game_asset(const std::string& directory
 
 const Mesh& Document::base_mesh() {
     commit_level();
-    return multires_.level(0);
+    return stack_->level(0);
 }
 
 const std::vector<MeshEdge>& Document::seams() const {
@@ -353,7 +424,7 @@ Result<SeamEdit> Document::edit_seams(std::span<const MeshEdge> edges, bool eras
 Result<SeamEdit> Document::paint_seam(std::span<const Vec3> points, bool erase) {
     if (points.empty()) return Error{ErrorCode::InvalidArgument, "seam stroke has no points"};
     const TriangleBVH& tree = base_bvh();
-    const SeamPath path = seam_path(multires_.level(0), base_adjacency_, tree, points);
+    const SeamPath path = seam_path(stack_->level(0), base_adjacency_, tree, points);
     auto edit = edit_seams(path.edges, erase, erase ? "Erase seam" : "Paint seam");
     if (edit) edit.value().segments_skipped = path.segments_skipped;
     return edit;
@@ -361,7 +432,7 @@ Result<SeamEdit> Document::paint_seam(std::span<const Vec3> points, bool erase) 
 
 Result<SeamEdit> Document::tap_seam(Vec3 point, bool erase) {
     const TriangleBVH& tree = base_bvh();
-    const MeshEdge e = nearest_edge(multires_.level(0), tree, point);
+    const MeshEdge e = nearest_edge(stack_->level(0), tree, point);
     if (e.first == kInvalidIndex) return Error{ErrorCode::InvalidArgument, "the base mesh has no edges"};
     return edit_seams(std::span<const MeshEdge>(&e, 1), erase, erase ? "Erase seam" : "Add seam");
 }
@@ -391,7 +462,7 @@ Result<UnwrapStats> Document::unwrap(UnwrapOptions options) {
 const std::vector<float>& Document::uv_layout() const {
     if (uv_layout_revision_ != uv_revision_) {
         const UVSet* uv = base_uv();
-        uv_layout_ = uv ? uv_layout_segments(multires_.level(0), *uv) : std::vector<float>{};
+        uv_layout_ = uv ? uv_layout_segments(stack_->level(0), *uv) : std::vector<float>{};
         uv_layout_revision_ = uv_revision_;
     }
     return uv_layout_;
@@ -410,7 +481,7 @@ Result<BakedAsset> Document::bake(const DocumentBakeOptions& options) {
     b.resolution = options.resolution;
     b.ao_samples = std::max(1, options.ao_samples);
     b.max_distance = std::max(0.0f, options.max_distance);
-    auto asset = bake_asset(low, *uv, multires_.level(multires_.top()), options.maps, b);
+    auto asset = bake_asset(low, *uv, stack_->level(stack_->top()), options.maps, b);
     if (!asset) return asset.error();
     asset.value().self_bake = level_count() == 1;
     asset.value().uv_stale = uv_stale();

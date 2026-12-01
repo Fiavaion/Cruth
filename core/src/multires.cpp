@@ -22,6 +22,11 @@ void MultiresStack::truncate(int k) {
     if (k >= 0 && k < level_count()) levels_.resize(std::size_t(k) + 1);
 }
 
+void MultiresStack::restore_positions(int k, std::vector<Vec3> positions) {
+    if (k < 0 || k >= level_count() || positions.size() != levels_[k].vertex_count()) return;
+    levels_[k].positions = std::move(positions);
+}
+
 void MultiresStack::set_positions(int k, const std::vector<Vec3>& positions) {
     if (k < 0 || k >= level_count() || positions.size() != levels_[k].vertex_count()) return;
 
