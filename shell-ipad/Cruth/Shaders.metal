@@ -36,7 +36,8 @@ static float3 apply_mask(float3 color, float mask) {
 // Studio clay look: key + fill + rim lights in view space, so the lighting
 // follows the camera like a matcap. PBR and IBL arrive with PRD P-04.
 static float3 clay(float3 n) {
-    const float3 base = float3(0.74, 0.60, 0.52);
+    // Clay, sRGB (0.74, 0.60, 0.52), written in linear because the drawable is sRGB.
+    const float3 base = float3(0.507, 0.319, 0.233);
     const float3 key = normalize(float3(0.45, 0.65, 0.6));
     const float3 fill = normalize(float3(-0.7, -0.1, 0.5));
 

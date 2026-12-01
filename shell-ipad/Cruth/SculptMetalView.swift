@@ -96,7 +96,8 @@ final class SculptMetalView: MTKView, UIGestureRecognizerDelegate, UIPencilInter
         super.init(frame: .zero, device: MTLCreateSystemDefaultDevice())
         colorPixelFormat = .bgra8Unorm_srgb
         depthStencilPixelFormat = .depth32Float
-        clearColor = MTLClearColor(red: 0.11, green: 0.115, blue: 0.13, alpha: 1)
+        // Dark slate, sRGB (0.11, 0.115, 0.13), in linear values for the sRGB drawable.
+        clearColor = MTLClearColor(red: 0.0116, green: 0.0126, blue: 0.0152, alpha: 1)
         preferredFramesPerSecond = 120
         isPaused = true
         enableSetNeedsDisplay = true
