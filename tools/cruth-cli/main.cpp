@@ -78,6 +78,10 @@ int usage() {
         "  insert-loop X Y Z [T]  insert a loop across the quad ring through the edge nearest X Y Z\n"
         "  loop-around       stroke (p lines, then end) round a feature -> closed loop through the quads under it\n"
         "  slide-loop X Y Z T  slide the edge loop through the edge nearest X Y Z by T in (-1, 1)\n"
+        "  tweak X Y Z TX TY TZ [R]  drag the vertex nearest X Y Z to T on the surface, welding it\n"
+        "                    onto a vertex within R of the drop (default: none)\n"
+        "  delete-face X Y Z [R]  delete the cage face nearest X Y Z (within R, default 0.1)\n"
+        "  mirror on|off [TOL]  mirror the cage across x = 0 for stats and apply (TOL: centre-line weld)\n"
         "  retopo-undo | retopo-redo   step through the retopology's own history\n"
         "  retopo-relax N | retopo-apply L   relax, or replace the sculpt keeping L levels\n"
         "brush types: standard clay inflate smooth flatten pinch crease grab mask\n",
@@ -294,6 +298,38 @@ int run_sculpt(const std::string& in_path, const std::string& script_path, const
             const auto [a, b] = retopo->nearest_edge(p);
             auto s = retopo->slide_loop(a, b, t);
             if (!s) return fail(where() + s.error().message);
+        } else if (cmd == "tweak") {
+            if (!retopo) return fail(where() + "run retopo-begin first");
+            Vec3 p, to;
+            float radius = 0;
+            if (!(in >> p.x >> p.y >> p.z >> to.x >> to.y >> to.z)) return fail(where() + "expected 'tweak X Y Z TX TY TZ [R]'");
+            in >> radius;
+            const Index v = retopo->nearest_vertex(p, 3.4e38f);
+            auto s = retopo->begin_tweak(v);
+            if (!s) return fail(where() + s.error().message);
+            retopo->update_tweak(to);
+            auto r = retopo->end_tweak(radius);
+            if (!r) return fail(where() + r.error().message);
+            if (r.value().merged) std::printf("tweak: welded\n");
+        } else if (cmd == "delete-face") {
+            if (!retopo) return fail(where() + "run retopo-begin first");
+            Vec3 p;
+            float radius = 0.1f;
+            if (!(in >> p.x >> p.y >> p.z)) return fail(where() + "expected 'delete-face X Y Z [R]'");
+            in >> radius;
+            const Index f = retopo->nearest_face(p, radius);
+            if (f == kInvalidIndex) return fail(where() + "delete-face: no cage face there");
+            retopo->delete_face(f);
+        } else if (cmd == "mirror") {
+            if (!retopo) return fail(where() + "run retopo-begin first");
+            std::string on;
+            float tolerance = 0;
+            in >> on >> tolerance;
+            if (on != "on" && on != "off") return fail(where() + "expected 'mirror on|off [TOL]'");
+            retopo->mirror_x = on == "on";
+            retopo->mirror_tolerance = tolerance;
+            const RetopoStats rs = retopo->stats();
+            std::printf("mirror %s: %zu quads, %zu crossing faces\n", on.c_str(), rs.quads, rs.mirror_crossing_faces);
         } else if (cmd == "retopo-undo" || cmd == "retopo-redo") {
             if (!retopo) return fail(where() + "run retopo-begin first");
             const bool done = cmd == "retopo-undo" ? retopo->undo() : retopo->redo();
@@ -309,7 +345,7 @@ int run_sculpt(const std::string& in_path, const std::string& script_path, const
             if (!retopo) return fail(where() + "run retopo-begin first");
             const RetopoStats rs = retopo->stats();
             std::printf("retopology: %zu quads, %zu triangles, %zu n-gons, %zu poles\n", rs.quads, rs.triangles, rs.ngons, rs.poles);
-            auto s = doc.adopt_retopology(retopo->mesh(), levels);
+            auto s = doc.adopt_retopology(retopo->output(), levels);
             if (!s) return fail(where() + s.error().message);
             retopo.reset();
         } else if (cmd == "p") {
