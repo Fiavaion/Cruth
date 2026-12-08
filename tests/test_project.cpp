@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
@@ -514,4 +516,175 @@ TEST(project_files_save_atomically_and_load_through_the_c_api) {
     cruth_retopo_destroy(retopo);
     cruth_document_destroy(doc);
     std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+// What a dense (format 0.1) file would spend on these levels: one LEVL chunk each.
+std::size_t dense_level_bytes(const MultiresStack& st) {
+    std::size_t total = 0;
+    for (int k = 0; k < st.level_count(); ++k) total += 16 + 8 + st.level(k).vertex_count() * sizeof(Vec3) + 4;
+    return total;
+}
+
+bool same_stack(const MultiresStack& a, const MultiresStack& b) {
+    if (a.level_count() != b.level_count()) return false;
+    for (int k = 0; k < a.level_count(); ++k) {
+        if (!same_bits(a.level(k).positions, b.level(k).positions) || !same_topology(a.level(k), b.level(k))) return false;
+    }
+    return true;
+}
+
+std::string read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+TEST(project_sparse_levels_round_trip_bit_exact_and_small) {
+    Document doc(make_quad_sphere(2, 1.0f));
+    REQUIRE(doc.subdivide(3).is_ok());
+    stroke(doc, BrushType::Standard, {-0.1f, 0.99f, 0}, {0.1f, 0.99f, 0}, 0.15f);  // a local edit at the top level
+    const ProjectSnapshot saved{doc.capture(), {}, {}};
+    const auto stack = Document::folded_stack(saved.document);
+    const std::string bytes = encode_project(saved);
+    std::uint16_t minor = 0;
+    std::memcpy(&minor, bytes.data() + 10, 2);
+    CHECK_EQ(minor, kProjectFormatMinor);
+
+    auto storage = project_level_storage(bytes);
+    REQUIRE(ok(storage) && storage.value().size() == 4);
+    for (int k = 0; k < 4; ++k) {
+        const ProjectLevelStorage& s = storage.value()[std::size_t(k)];
+        CHECK_EQ(s.vertices, std::uint32_t(stack->level(k).vertex_count()));
+        CHECK(s.sparse == (k > 0));  // level 0 is always dense
+    }
+    const ProjectLevelStorage& top = storage.value()[3];
+    CHECK(top.stored > 0 && top.stored * 10 < top.vertices);
+    CHECK(bytes.size() * 4 < dense_level_bytes(*stack));
+
+    auto loaded = decode_project(bytes);
+    REQUIRE(ok(loaded));
+    CHECK(same_stack(*stack, *loaded.value().document.stack));
+    CHECK(encode_project({loaded.value().document, {}, {}}) == bytes);
+}
+
+TEST(project_level_with_every_vertex_moved_is_written_dense) {
+    Document doc(make_quad_sphere(2, 1.0f));
+    REQUIRE(doc.subdivide(2).is_ok());
+    MultiresStack moved = *doc.capture().stack;
+    std::vector<Vec3> p = moved.level(2).positions;
+    for (Vec3& v : p) v = v * 1.01f;
+    moved.restore_positions(2, p);
+    Document::Capture c = doc.capture();
+    c.stack = Document::share_stack(std::move(moved));
+    const std::string bytes = encode_project({c, {}, {}});
+
+    auto storage = project_level_storage(bytes);
+    REQUIRE(ok(storage) && storage.value().size() == 3);
+    CHECK(storage.value()[1].sparse && storage.value()[1].stored == 0);  // untouched: nothing stored
+    CHECK(!storage.value()[2].sparse && storage.value()[2].stored == storage.value()[2].vertices);
+    // The top level is the format 0.1 LEVL chunk: flags 0, level, count, every position.
+    bool found = false;
+    for (std::size_t at : chunk_offsets(bytes)) {
+        std::uint32_t flags = 0, k = 0;
+        std::uint64_t length = 0;
+        std::memcpy(&flags, bytes.data() + at + 4, 4);
+        std::memcpy(&length, bytes.data() + at + 8, 8);
+        std::memcpy(&k, bytes.data() + at + 16, 4);
+        if (std::memcmp(bytes.data() + at, "LEVL", 4) == 0 && k == 2) {
+            found = flags == 0 && length == 8 + p.size() * sizeof(Vec3);
+        }
+    }
+    CHECK(found);
+    CHECK(bytes.size() <= dense_level_bytes(*c.stack) + 16 + 1024);  // no larger than an all-dense file
+    auto loaded = decode_project(bytes);
+    REQUIRE(ok(loaded));
+    CHECK(same_stack(*c.stack, *loaded.value().document.stack));
+}
+
+TEST(project_format_0_1_file_still_loads_bit_exactly) {
+    // tests/data/project_minor1.cruth was written by format 0.1, before sparse
+    // levels: a cube, two levels added, sculpted at levels 2 and 1.
+    const std::string bytes = read_file(std::string(CRUTH_TEST_DATA_DIR) + "/project_minor1.cruth");
+    REQUIRE(bytes.size() > 16);
+    std::uint16_t minor = 0;
+    std::memcpy(&minor, bytes.data() + 10, 2);
+    CHECK_EQ(minor, std::uint16_t(1));
+    auto loaded = decode_project(bytes);
+    REQUIRE(ok(loaded));
+    const MultiresStack& st = *loaded.value().document.stack;
+    REQUIRE(st.level_count() == 3);
+    int levels = 0;
+    for (std::size_t at : chunk_offsets(bytes)) {
+        if (std::memcmp(bytes.data() + at, "LEVL", 4) != 0) continue;
+        std::uint32_t k = 0, n = 0;
+        std::memcpy(&k, bytes.data() + at + 16, 4);
+        std::memcpy(&n, bytes.data() + at + 20, 4);
+        REQUIRE(k < 3 && n == st.level(int(k)).vertex_count());
+        CHECK(std::memcmp(bytes.data() + at + 24, st.level(int(k)).positions.data(), n * sizeof(Vec3)) == 0);
+        ++levels;
+    }
+    CHECK_EQ(levels, 3);
+    // Saved again, the top level's untouched vertices are left out, and it all comes back exactly.
+    const std::string resaved = encode_project({loaded.value().document, {}, {}});
+    CHECK(resaved.size() < bytes.size());
+    auto again = decode_project(resaved);
+    REQUIRE(ok(again));
+    CHECK(same_stack(st, *again.value().document.stack));
+}
+
+TEST(project_refuses_bad_sparse_levels) {
+    // A cube with one untouched level: level 1 (26 vertices) is an SLVL with no runs.
+    Document doc(make_cube(1.0f));
+    REQUIRE(doc.subdivide(1).is_ok());
+    const std::string bytes = encode_project({doc.capture(), {}, {}});
+    const MultiresStack& want = *doc.capture().stack;
+    std::size_t slvl = 0, slvl_end = 0;
+    for (std::size_t at : chunk_offsets(bytes)) {
+        if (std::memcmp(bytes.data() + at, "SLVL", 4) != 0) continue;
+        std::uint64_t length = 0;
+        std::memcpy(&length, bytes.data() + at + 8, 8);
+        slvl = at;
+        slvl_end = at + 16 + std::size_t(length) + 4;
+    }
+    REQUIRE(slvl > 0);
+    auto with_level1 = [&](const std::string& payload) {
+        return decode_project(bytes.substr(0, slvl) + make_chunk("SLVL", 1, payload) + bytes.substr(slvl_end));
+    };
+    auto refused = [&](const std::string& payload, const char* why) {
+        auto r = with_level1(payload);
+        const bool ok_refusal = !r.is_ok() && r.error().message.find(why) != std::string::npos;
+        if (!ok_refusal) std::fprintf(stderr, "    expected '%s', got: %s\n", why, r ? "loaded" : r.error().message.c_str());
+        return ok_refusal;
+    };
+
+    // A well-formed run overwrites exactly its vertices; the rest stay the subdivision.
+    auto good = with_level1(u32s({1, 26, 1, 5, 2}) + floats({1, 2, 3, 4, 5, 6}));
+    REQUIRE(ok(good));
+    std::vector<Vec3> expect = want.level(1).positions;
+    expect[5] = {1, 2, 3};
+    expect[6] = {4, 5, 6};
+    CHECK(same_bits(good.value().document.stack->level(1).positions, expect));
+
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    CHECK(refused(u32s({1, 26, 3, 0, 1}), "run table is cut short"));
+    CHECK(refused(u32s({1, 26, 0xFFFFFFFFu}), "run table is cut short"));
+    CHECK(refused(u32s({1, 26, 1, 25, 2}) + floats({0, 0, 0, 0, 0, 0}), "beyond its vertex count"));
+    CHECK(refused(u32s({1, 26, 1, 0xFFFFFFF0u, 0x20}), "beyond its vertex count"));
+    CHECK(refused(u32s({1, 26, 2, 0, 3, 2, 2}) + floats({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}), "overlap"));
+    CHECK(refused(u32s({1, 26, 2, 5, 1, 2, 1}) + floats({0, 0, 0, 0, 0, 0}), "out of order"));
+    CHECK(refused(u32s({1, 26, 1, 3, 0}), "empty run"));
+    CHECK(refused(u32s({1, 26, 1, 5, 1}) + floats({0, nan, 0}), "not finite"));
+    CHECK(refused(u32s({1, 26, 1, 5, 1}) + floats({inf, 0, 0}), "not finite"));
+    CHECK(refused(u32s({1, 26, 1, 0, 4}) + floats({0, 0, 0, 0, 0, 0, 0, 0, 0}), "stored positions are cut short"));
+    CHECK(refused(u32s({1, 26, 1, 0, 26}), "stored positions are cut short"));
+    CHECK(refused(u32s({1, 25, 0}), "has 25 vertices"));
+    CHECK(refused(u32s({1}), "SLVL is cut short"));
+    // Level 0 is always dense, and a level is stored once.
+    auto base = decode_project(insert_chunk(bytes, "SLVL", 1, u32s({0, 8, 0})));
+    CHECK(!base.is_ok() && base.error().message.find("level 0") != std::string::npos);
+    auto twice = decode_project(insert_chunk(bytes, "LEVL", 0, u32s({1, 0})));
+    CHECK(!twice.is_ok() && twice.error().message.find("appears twice") != std::string::npos);
 }

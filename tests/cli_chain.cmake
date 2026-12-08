@@ -45,6 +45,8 @@ if(NOT rc EQUAL 0 OR NOT out MATCHES "unwrap: 1536 base faces" OR out MATCHES "s
 endif()
 # Project files: a multires sculpt with a mask, seams, an unwrap, a guide and a cage is
 # saved, reported by info, loaded and saved again, which must reproduce the file exactly.
+# Level 0 is stored in full; the finer levels store only the vertices sculpting moved
+# away from the subdivision (sparse).
 file(REMOVE ${WORK}/session.cruth ${WORK}/resaved.cruth)
 execute_process(COMMAND ${CLI} sculpt ${WORK}/base.obj ${PROJECT_SCRIPT} ${WORK}/session_level.obj
   WORKING_DIRECTORY ${WORK} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
@@ -52,7 +54,8 @@ message(STATUS "${out}${err}")
 if(NOT rc EQUAL 0 OR NOT EXISTS ${WORK}/session.cruth)
   message(FATAL_ERROR "project script (${rc})")
 endif()
-set(project_info "project: 3 levels, at level 1, base locked.*level 2: 24578 vertices, 24576 faces.*\
+set(project_info "project: 3 levels, at level 1, base locked.*level 0: 1538 vertices, 1536 faces; 1538 stored\n.*\
+level 1: 6146 vertices, 6144 faces; [0-9]+ stored \\(sparse\\).*level 2: 24578 vertices, 24576 faces; [0-9]+ stored \\(sparse\\).*\
 mask: [1-9][0-9]* masked.*seams: 64 edges; UVs: [0-9]+ charts.*guides: 1 strokes, 3 points.*\
 cage: 4 vertices, 1 quads, 0 other faces, 3 pending taps, mirror x on")
 execute_process(COMMAND ${CLI} info ${WORK}/session.cruth RESULT_VARIABLE rc OUTPUT_VARIABLE saved_info)

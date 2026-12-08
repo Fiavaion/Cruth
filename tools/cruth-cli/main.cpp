@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -174,11 +175,17 @@ int project_info(const std::string& path) {
     if (!loaded) return fail(loaded.error().message);
     const ProjectSnapshot& p = loaded.value();
     const Document::Capture& d = p.document;
+    std::ifstream file(path, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    auto storage = project_level_storage(bytes);
+    if (!storage) return fail(storage.error().message);
     std::printf("project: %d levels, at level %d, base %s\n", d.stack->level_count(), d.level,
                 d.base_locked ? "locked" : "unlocked");
     for (int k = 0; k < d.stack->level_count(); ++k) {
         const Mesh& m = d.stack->level(k);
-        std::printf("  level %d: %zu vertices, %zu faces\n", k, m.vertex_count(), m.face_count());
+        const ProjectLevelStorage& s = storage.value()[std::size_t(k)];
+        std::printf("  level %d: %zu vertices, %zu faces; %u stored%s\n", k, m.vertex_count(), m.face_count(), s.stored,
+                    s.sparse ? " (sparse)" : "");
     }
     const auto masked = std::count_if(d.mask.begin(), d.mask.end(), [](float m) { return m != 0.0f; });
     std::printf("mask: %zu masked vertices\n", std::size_t(masked));
