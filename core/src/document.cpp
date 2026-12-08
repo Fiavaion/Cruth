@@ -481,6 +481,7 @@ Result<BakedAsset> Document::bake(const DocumentBakeOptions& options) {
     b.resolution = options.resolution;
     b.ao_samples = std::max(1, options.ao_samples);
     b.max_distance = std::max(0.0f, options.max_distance);
+    b.use_gpu = options.use_gpu;
     auto asset = bake_asset(low, *uv, stack_->level(stack_->top()), options.maps, b);
     if (!asset) return asset.error();
     asset.value().self_bake = level_count() == 1;

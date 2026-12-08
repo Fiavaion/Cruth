@@ -74,6 +74,7 @@ struct DocumentBakeOptions {
     std::vector<BakeMap> maps{BakeMap::TangentNormal, BakeMap::Height, BakeMap::AmbientOcclusion};
     int ao_samples = 32;
     float max_distance = 0;
+    bool use_gpu = false;  // BakeOptions::use_gpu
 };
 
 struct SeamEdit {

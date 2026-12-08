@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import Metal
 import XCTest
 
 /// Smoke tests for the main flows, driven with synthesised finger touches in the
@@ -995,6 +996,10 @@ final class CruthUITests: XCTestCase {
         XCTAssertTrue(note.waitForExistence(timeout: 10), "a one-level bake gave no explanation")
         XCTAssertTrue(note.label.contains("one detail level"), "unexpected note: \(note.label)")
         XCTAssertTrue(app.buttons["exportBakedAssetButton"].isEnabled, "the bake cannot be exported")
+        // AO is baked by default; it runs on the GPU wherever the GPU can trace rays.
+        let occlusion = app.staticTexts["bakeOcclusion"]
+        let rayTracing = MTLCreateSystemDefaultDevice()?.supportsRaytracing ?? false
+        XCTAssertEqual(occlusion.label, rayTracing ? "Occlusion on GPU" : "Occlusion on CPU")
     }
 
     // MARK: Diagnostics

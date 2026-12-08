@@ -275,6 +275,12 @@ struct UVPanel: View {
                 .font(.footnote)
                 .monospacedDigit()
                 .accessibilityIdentifier("bakeReport")
+            if report.maps & UInt32(CRUTH_BAKE_MAP_AO) != 0 {
+                Text(report.ao_on_gpu ? "Occlusion on GPU" : "Occlusion on CPU")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("bakeOcclusion")
+            }
             if report.self_bake {
                 Text("This model has one detail level, so there is no sculpt detail to capture: the maps are flat. " +
                      "Use Quad Remesh or Retopo with Keep Sculpt Detail first.")

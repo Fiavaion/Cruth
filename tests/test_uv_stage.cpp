@@ -14,6 +14,7 @@
 #include "cruth/bvh.hpp"
 #include "cruth/cruth.h"
 #include "cruth/document.hpp"
+#include "cruth/gpu_occlusion.hpp"
 #include "cruth/primitives.hpp"
 #include "cruth/tangents.hpp"
 #include "cruth/uv_stage.hpp"
@@ -465,6 +466,7 @@ TEST(c_api_uv_stage_round_trip) {
     CHECK_EQ(report.charts, us.charts);
     CHECK(report.texels > 0);
     CHECK_EQ(report.triangles, cruth_document_triangle_count(doc));
+    CHECK(!report.ao_on_gpu);  // the default is the CPU reference
 
     std::vector<uint8_t> rgba(64 * 64 * 4);
     CHECK(cruth_bake_copy_rgba8(bake, CRUTH_BAKE_MAP_NORMAL | CRUTH_BAKE_MAP_AO, 0, rgba.data(), rgba.size()) ==
@@ -496,6 +498,15 @@ TEST(c_api_uv_stage_round_trip) {
     cruth_bake_destroy(bake);
     cruth_bake_destroy(nullptr);
 
+    // Asked for the GPU, the report says whether occlusion ran there.
+    const bool gpu_available = GpuOcclusion::create(TriangleBVH(make_cube())).is_ok();
+    bo.use_gpu = true;
+    REQUIRE(cruth_document_bake(doc, &bo, &bake) == CRUTH_OK);
+    const CruthBakeReport gpu_report = cruth_bake_report(bake);
+    CHECK(gpu_report.ao_on_gpu == gpu_available);
+    CHECK_EQ(gpu_report.texels, report.texels);
+    cruth_bake_destroy(bake);
+    bo.use_gpu = false;
     // Curvature and cavity: opt-in bits, previews and PNGs; the next bit up is still unknown.
     bo.maps = CRUTH_BAKE_MAP_CURVATURE | (1u << 6);
     CHECK(cruth_document_bake(doc, &bo, &bake) == CRUTH_ERROR_INVALID_ARGUMENT);

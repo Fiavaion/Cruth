@@ -225,6 +225,7 @@ extension SculptSession {
             var options = cruth_bake_options_default()
             options.texture_size = size
             options.maps = maps
+            options.use_gpu = true  // occlusion rays on the GPU when it can; the core falls back to the CPU
             var handle: OpaquePointer?
             let status = cruth_document_bake(doc, &options, &handle)
             result.value = handle
@@ -237,7 +238,7 @@ extension SculptSession {
             self.bakeReport = report
             self.bakeSerial += 1
             Log.commands.info("Bake: \(report.texels) texels, \(report.misses) misses, self bake \(report.self_bake), " +
-                              "stale \(report.uv_stale)")
+                              "stale \(report.uv_stale), occlusion on GPU \(report.ao_on_gpu)")
             self.flash(report.self_bake ? "Baked, but there was no detail to capture" : "Baked \(report.texture_size) px maps")
         }
     }

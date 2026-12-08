@@ -56,10 +56,11 @@ int usage() {
         "  unwrap <in> <out.obj> [--tiles N] [--resolution R] [--angle DEG]\n"
         "                                                        automatic UVs (OBJ with vt)\n"
         "  bake <low.obj> <high> <prefix> [--maps LIST] [--resolution N] [--distance D]\n"
-        "       [--ao-samples N] [--format png8|png16|exr|exr32]\n"
+        "       [--ao-samples N] [--format png8|png16|exr|exr32] [--gpu]\n"
         "                                                        maps: normal,object_normal,height,vdm,ao,\n"
         "                                                        curvature,cavity (curvature PNG is\n"
         "                                                        0.5 + H / (2 * scale), scale printed)\n"
+        "                                                        --gpu: trace AO on the GPU when available\n"
         "                                                        writes <prefix>_<map>.<1001+tile>.<ext>\n"
         "  convert <in> <out>                                    OBJ / STL / PLY by extension\n"
         "                                                        (wherever a mesh is read, a .cruth project\n"
@@ -739,6 +740,7 @@ int main(int argc, char** argv) {
         o.resolution = std::atoi(option(args, "--resolution", "1024").c_str());
         o.max_distance = std::strtof(option(args, "--distance", "0").c_str(), nullptr);
         o.ao_samples = std::atoi(option(args, "--ao-samples", "32").c_str());
+        o.use_gpu = flag(args, "--gpu");
         const std::string format = option(args, "--format", "");
         const std::string list = option(args, "--maps", "normal,height");
         if (args.size() != 3) return usage();
@@ -752,9 +754,13 @@ int main(int argc, char** argv) {
         auto high = load(args[1]);
         if (!high) return fail(high.error().message);
         BakeStats stats;
+        const auto start = std::chrono::steady_clock::now();
         auto baked = bake(low.value(), uv, high.value(), maps, o, &stats);
         if (!baked) return fail(baked.error().message);
-        std::printf("%zu texels, %zu missed (cage distance %.4g)\n", stats.texels, stats.misses, double(stats.max_distance));
+        const bool ao = std::find(maps.begin(), maps.end(), BakeMap::AmbientOcclusion) != maps.end();
+        std::printf("%zu texels, %zu missed (cage distance %.4g), %.2f s%s\n", stats.texels, stats.misses,
+                    double(stats.max_distance), seconds_since(start),
+                    !ao ? "" : stats.ao_on_gpu ? ", occlusion on GPU" : ", occlusion on CPU");
         for (const auto& m : baked.value()) {
             // Displacement needs float range; colour-like maps default to 16-bit PNG.
             const bool displacement = m.map == BakeMap::Height || m.map == BakeMap::VectorDisplacement;
