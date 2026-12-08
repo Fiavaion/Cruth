@@ -35,6 +35,12 @@ run(${CLI} unwrap ${WORK}/low.obj ${WORK}/low_uv.obj --resolution 256)
 run(${CLI} unwrap ${WORK}/quads.obj ${WORK}/quads_uv.obj --resolution 256)
 run(${CLI} bake ${WORK}/quads_uv.obj ${WORK}/smooth.obj ${WORK}/quadhead --resolution 128 --maps normal,height)
 run(${CLI} bake ${WORK}/low_uv.obj ${WORK}/smooth.obj ${WORK}/head --resolution 256 --maps normal,height,vdm,ao --ao-samples 8)
+# Curvature and cavity (PRD K-01), as 16-bit and 8-bit PNGs.
+file(REMOVE ${WORK}/curv_curvature.1001.png ${WORK}/curv_cavity.1001.png)
+run(${CLI} bake ${WORK}/low_uv.obj ${WORK}/smooth.obj ${WORK}/curv --resolution 128 --maps curvature,cavity)
+if(NOT EXISTS ${WORK}/curv_curvature.1001.png OR NOT EXISTS ${WORK}/curv_cavity.1001.png)
+  message(FATAL_ERROR "the curvature and cavity bake did not write both maps")
+endif()
 # UV and bake stage on the document: seams on the base level, unwrap, bake the finest level.
 execute_process(COMMAND ${CLI} sculpt ${WORK}/base.obj ${UV_SCRIPT} ${WORK}/uvsphere_level.obj
   WORKING_DIRECTORY ${WORK} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)

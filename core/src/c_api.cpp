@@ -909,14 +909,18 @@ struct CruthBake {
 
 namespace {
 
-constexpr uint32_t kBakeMapBits[] = {CRUTH_BAKE_MAP_NORMAL, CRUTH_BAKE_MAP_HEIGHT, CRUTH_BAKE_MAP_AO, CRUTH_BAKE_MAP_VDM};
-constexpr uint32_t kAllBakeMaps = CRUTH_BAKE_MAP_NORMAL | CRUTH_BAKE_MAP_HEIGHT | CRUTH_BAKE_MAP_AO | CRUTH_BAKE_MAP_VDM;
+constexpr uint32_t kBakeMapBits[] = {CRUTH_BAKE_MAP_NORMAL, CRUTH_BAKE_MAP_HEIGHT,    CRUTH_BAKE_MAP_AO,
+                                     CRUTH_BAKE_MAP_VDM,    CRUTH_BAKE_MAP_CURVATURE, CRUTH_BAKE_MAP_CAVITY};
+constexpr uint32_t kAllBakeMaps = CRUTH_BAKE_MAP_NORMAL | CRUTH_BAKE_MAP_HEIGHT | CRUTH_BAKE_MAP_AO | CRUTH_BAKE_MAP_VDM |
+                                  CRUTH_BAKE_MAP_CURVATURE | CRUTH_BAKE_MAP_CAVITY;
 
 cruth::BakeMap bake_map_of(uint32_t bit) {
     switch (bit) {
         case CRUTH_BAKE_MAP_HEIGHT: return cruth::BakeMap::Height;
         case CRUTH_BAKE_MAP_AO: return cruth::BakeMap::AmbientOcclusion;
         case CRUTH_BAKE_MAP_VDM: return cruth::BakeMap::VectorDisplacement;
+        case CRUTH_BAKE_MAP_CURVATURE: return cruth::BakeMap::Curvature;
+        case CRUTH_BAKE_MAP_CAVITY: return cruth::BakeMap::Cavity;
         default: return cruth::BakeMap::TangentNormal;
     }
 }
@@ -1127,6 +1131,7 @@ CruthBakeReport cruth_bake_report(const CruthBake* bake) {
         for (uint32_t bit : kBakeMapBits) {
             if (bake_map_of(bit) == m.map) r.maps |= bit;
         }
+        if (m.map == cruth::BakeMap::Curvature) r.curvature_scale = m.scale;
         if (m.map != cruth::BakeMap::Height) continue;
         for (float v : m.image.pixels) {
             r.height_min = first ? v : std::min(r.height_min, v);

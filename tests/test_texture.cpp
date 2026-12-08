@@ -236,6 +236,142 @@ TEST(bake_detail_shows_up_in_height_and_normal) {
     CHECK(std::string(bake_map_name(BakeMap::VectorDisplacement)) == "vdm");
 }
 
+namespace {
+
+// Fine grid over the unit square facing +Z (the unit_quad's footprint), with z = depth(x).
+template <typename Depth>
+Mesh unit_grid(int divisions, Depth depth) {
+    Mesh m = make_plane(divisions, 1.0f);
+    for (auto& p : m.positions) {
+        const float x = p.x + 0.5f, y = 0.5f - p.z;  // rotate +Y up to +Z, keeping the winding
+        p = {x, y, depth(x)};
+    }
+    return m;
+}
+
+}  // namespace
+
+TEST(curvature_of_a_sphere_is_one_over_r) {
+    const float r = 2.0f;
+    Mesh high = make_quad_sphere(5, r);
+    const std::vector<float> H = vertex_mean_curvature(high);
+    REQUIRE(H.size() == high.vertex_count());
+    double worst = 0, mean = 0;
+    for (float h : H) {
+        worst = std::max(worst, double(std::abs(h * r - 1.0f)));
+        mean += double(std::abs(h * r - 1.0f)) / double(H.size());
+    }
+    // Fan-split quads make the estimate slightly anisotropic: within 1% on average, 15% at worst
+    // (the valence-3 cube corners).
+    CHECK(mean < 0.01);
+    CHECK(worst < 0.15);
+
+    Mesh low = make_quad_sphere(3, r);
+    UnwrapOptions uo;
+    uo.resolution = 64;
+    auto uv = auto_unwrap(low, uo);
+    REQUIRE(uv.is_ok());
+    const BakeMap maps[] = {BakeMap::Curvature, BakeMap::Cavity};
+    auto baked = bake(low, uv.value(), high, maps, {.resolution = 64, .padding = 2});
+    REQUIRE(baked.is_ok());
+    REQUIRE(baked.value().size() == 2u);
+    const BakedMap& curv = baked.value()[0];
+    const BakedMap& cav = baked.value()[1];
+    CHECK(std::string(bake_map_name(curv.map)) == "curvature");
+    CHECK(std::string(bake_map_name(cav.map)) == "cavity");
+    CHECK_EQ(curv.image.channels, 1);
+    CHECK_NEAR(curv.scale, 1.0f / r, 0.05f / r);  // the 99th percentile of a uniform field
+    CHECK_EQ(cav.scale, 0.0f);
+    int covered = 0;
+    double worst_texel = 0, min_cavity = 1;
+    for (std::size_t i = 0; i < curv.image.pixels.size(); ++i) {
+        const float h = curv.image.pixels[i];
+        min_cavity = std::min(min_cavity, double(cav.image.pixels[i]));
+        if (h == 0) continue;  // background
+        ++covered;
+        worst_texel = std::max(worst_texel, double(std::abs(h * r - 1.0f)));
+    }
+    CHECK(covered > 64 * 64 / 3);
+    CHECK(worst_texel < 0.15);
+    CHECK(min_cavity > 0.999);  // convex everywhere: no cavity
+    // Exported as 0.5 + H / (2 scale): a sphere at its own scale is close to white.
+    const Image encoded = encode_curvature(curv);
+    float max_encoded = 0;
+    for (float v : encoded.pixels) max_encoded = std::max(max_encoded, v);
+    CHECK(max_encoded > 0.95f && max_encoded <= 1.0f);
+    CHECK(encode_curvature(cav).pixels.empty());
+}
+
+TEST(curvature_of_a_flat_surface_is_zero) {
+    UVSet uv;
+    Mesh low = unit_quad(&uv, false);
+    Mesh high = unit_grid(32, [](float) { return 0.0f; });
+    const BakeMap maps[] = {BakeMap::Curvature, BakeMap::Cavity};
+    BakeStats stats;
+    auto baked = bake(low, uv, high, maps, {.resolution = 32, .padding = 1}, &stats);
+    REQUIRE(baked.is_ok());
+    CHECK(stats.texels > 900 && stats.misses == 0);
+    float worst = 0, min_cavity = 1;
+    for (float h : baked.value()[0].image.pixels) worst = std::max(worst, std::abs(h));
+    for (float c : baked.value()[1].image.pixels) min_cavity = std::min(min_cavity, c);
+    CHECK(worst < 1e-3f);
+    CHECK_EQ(min_cavity, 1.0f);
+    CHECK(baked.value()[0].scale > 0);  // the 1 / diagonal floor, so noise stays grey
+}
+
+TEST(cavity_darkens_a_groove_only) {
+    // A Gaussian groove along x = 0.5: depth d, width sigma, so H = -d / (2 sigma^2) = -11.1 at its floor.
+    const float d = 0.02f, sigma = 0.03f;
+    UVSet uv;
+    Mesh low = unit_quad(&uv, false);
+    Mesh high = unit_grid(160, [&](float x) { return -d * std::exp(-(x - 0.5f) * (x - 0.5f) / (2 * sigma * sigma)); });
+    const std::vector<float> H = vertex_mean_curvature(high);
+    float floor_h = 0;
+    for (std::size_t v = 0; v < H.size(); ++v) {
+        if (std::abs(high.positions[v].x - 0.5f) < 1e-4f && std::abs(high.positions[v].y - 0.5f) < 0.3f) {
+            floor_h = std::min(floor_h, H[v]);
+        }
+    }
+    CHECK_NEAR(floor_h, -d / (2 * sigma * sigma), 1.5f);
+
+    const BakeMap maps[] = {BakeMap::Curvature, BakeMap::Cavity};
+    const float radius = 0.05f;
+    const int res = 64;
+    auto baked = bake(low, uv, high, maps, {.resolution = res, .padding = 1, .cavity_radius = radius});
+    REQUIRE(baked.is_ok());
+    const Image& curv = baked.value()[0].image;
+    const Image& cav = baked.value()[1].image;
+    float centre_h = 0, centre_cavity = 1, far_cavity = 1, far_h = 0;
+    double formula_error = 0;
+    for (int y = 4; y < res - 4; ++y) {
+        for (int x = 0; x < res; ++x) {
+            const float u = (float(x) + 0.5f) / float(res);
+            const float h = curv.at(x, y, 0), c = cav.at(x, y, 0);
+            formula_error = std::max(formula_error, double(std::abs(c - (1 - std::clamp(-h * radius, 0.0f, 1.0f)))));
+            if (std::abs(u - 0.5f) < 0.01f) {
+                centre_h = std::min(centre_h, h);
+                centre_cavity = std::min(centre_cavity, c);
+            }
+            if (std::abs(u - 0.5f) > 0.2f && x > 2 && x < res - 3) {
+                far_cavity = std::min(far_cavity, c);
+                far_h = std::max(far_h, std::abs(h));
+            }
+        }
+    }
+    CHECK(centre_h < -8.0f);           // concave: negative, near -11
+    CHECK(centre_cavity < 0.6f);       // 1 - 11 * 0.05 = 0.44
+    CHECK_EQ(far_cavity, 1.0f);        // flat well away from the groove
+    CHECK(far_h < 0.05f);
+    CHECK(formula_error < 1e-5);       // cavity = 1 - clamp(-H R, 0, 1) texel by texel
+
+    // The auto radius (0.5% of the diagonal, ~0.007) still marks the groove floor, more lightly.
+    auto auto_r = bake(low, uv, high, maps, {.resolution = res, .padding = 1});
+    REQUIRE(auto_r.is_ok());
+    float auto_centre = 1;
+    for (int y = 4; y < res - 4; ++y) auto_centre = std::min(auto_centre, auto_r.value()[1].image.at(res / 2, y, 0));
+    CHECK(auto_centre < 0.97f && auto_centre > 0.8f);
+}
+
 TEST(bake_rejects_bad_input) {
     Mesh low = make_cube();
     const BakeMap maps[] = {BakeMap::Height};

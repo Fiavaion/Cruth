@@ -203,9 +203,10 @@ std::vector<std::uint8_t> bake_preview_rgba8(const BakedMap& map) {
     const std::size_t texels = std::size_t(img.width) * std::size_t(img.height);
     std::vector<std::uint8_t> out(texels * 4, 255);
     if (img.channels <= 0 || img.pixels.size() < texels * std::size_t(img.channels)) return out;
-    const bool offset = map.map == BakeMap::Height || map.map == BakeMap::VectorDisplacement;
-    float scale = 0;
-    if (offset) {
+    const bool curvature = map.map == BakeMap::Curvature;
+    const bool offset = map.map == BakeMap::Height || map.map == BakeMap::VectorDisplacement || curvature;
+    float scale = curvature ? map.scale : 0;
+    if (offset && !(scale > 0)) {
         for (float v : img.pixels) {
             if (std::isfinite(v)) scale = std::max(scale, std::abs(v));
         }

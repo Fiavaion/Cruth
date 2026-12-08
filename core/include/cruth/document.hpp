@@ -62,8 +62,8 @@ struct BakedAsset {
 };
 
 // Writes <name>.obj (fan-triangulated, with vt and vn, as baked) and one file
-// per map: <name>_<map>.png (normal 16-bit, AO 8-bit) or .exr (height and VDM,
-// 32-bit float). With more than one UDIM tile, map files are
+// per map: <name>_<map>.png (normal 16-bit, AO and cavity 8-bit, curvature 16-bit
+// grey encoded by encode_curvature) or .exr (height and VDM, 32-bit float). With more than one UDIM tile, map files are
 // <name>_<map>.<1001 + tile>.<ext>. Returns the paths written.
 Result<std::vector<std::string>> write_baked_asset(const BakedAsset& asset, const std::string& directory,
                                                    const std::string& name);

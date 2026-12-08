@@ -56,7 +56,9 @@ int usage() {
         "                                                        automatic UVs (OBJ with vt)\n"
         "  bake <low.obj> <high> <prefix> [--maps LIST] [--resolution N] [--distance D]\n"
         "       [--ao-samples N] [--format png8|png16|exr|exr32]\n"
-        "                                                        maps: normal,object_normal,height,vdm,ao\n"
+        "                                                        maps: normal,object_normal,height,vdm,ao,\n"
+        "                                                        curvature,cavity (curvature PNG is\n"
+        "                                                        0.5 + H / (2 * scale), scale printed)\n"
         "                                                        writes <prefix>_<map>.<1001+tile>.<ext>\n"
         "  convert <in> <out>                                    OBJ / STL / PLY by extension\n"
         "                                                        (wherever a mesh is read, a .cruth project\n"
@@ -125,7 +127,7 @@ bool parse_maps(const std::string& list, std::vector<BakeMap>& maps, std::string
         const std::string name = list.substr(start, comma - start);
         bool found = false;
         for (BakeMap m : {BakeMap::TangentNormal, BakeMap::ObjectNormal, BakeMap::Height, BakeMap::VectorDisplacement,
-                          BakeMap::AmbientOcclusion}) {
+                          BakeMap::AmbientOcclusion, BakeMap::Curvature, BakeMap::Cavity}) {
             if (name == bake_map_name(m)) {
                 maps.push_back(m);
                 found = true;
@@ -756,8 +758,11 @@ int main(int argc, char** argv) {
                               : ImageFormat::ExrFloat;
             const std::string path = args[2] + "_" + bake_map_name(m.map) + "." + std::to_string(1001 + m.tile) +
                                      (f.rfind("png", 0) == 0 ? ".png" : ".exr");
-            auto s = write_image(m.image, path, fmt);
+            // Curvature is signed: PNG stores it 0.5-biased (encode_curvature), EXR as raw H.
+            const bool encode = m.map == BakeMap::Curvature && f.rfind("png", 0) == 0;
+            auto s = write_image(encode ? encode_curvature(m) : m.image, path, fmt);
             if (!s) return fail(s.error().message);
+            if (m.map == BakeMap::Curvature) std::printf("curvature scale %.6g (1 / units)\n", double(m.scale));
             std::printf("wrote %s\n", path.c_str());
         }
         return 0;

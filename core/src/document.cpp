@@ -303,10 +303,10 @@ Result<std::vector<std::string>> write_baked_asset(const BakedAsset& asset, cons
         const bool displacement = m.map == BakeMap::Height || m.map == BakeMap::VectorDisplacement;
         const std::string tile = udim ? "." + std::to_string(1001 + m.tile) : "";
         const std::string path = base + "_" + bake_map_name(m.map) + tile + (displacement ? ".exr" : ".png");
-        const ImageFormat fmt = displacement                           ? ImageFormat::ExrFloat
-                                : m.map == BakeMap::AmbientOcclusion ? ImageFormat::Png8
-                                                                     : ImageFormat::Png16;
-        auto w = write_image(m.image, path, fmt);
+        const ImageFormat fmt = displacement ? ImageFormat::ExrFloat
+                                : m.map == BakeMap::AmbientOcclusion || m.map == BakeMap::Cavity ? ImageFormat::Png8
+                                                                                                  : ImageFormat::Png16;
+        auto w = m.map == BakeMap::Curvature ? write_image(encode_curvature(m), path, fmt) : write_image(m.image, path, fmt);
         if (!w) return w.error();
         files.push_back(path);
     }

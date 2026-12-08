@@ -446,6 +446,13 @@ enum {
     CRUTH_BAKE_MAP_HEIGHT = 1 << 1, /* signed distance along the low normal (object units) */
     CRUTH_BAKE_MAP_AO = 1 << 2,     /* ambient occlusion, 1 = open */
     CRUTH_BAKE_MAP_VDM = 1 << 3,    /* tangent-space vector displacement (object units) */
+    /* Signed mean curvature H of the sculpt, 1 / object units: convex > 0, concave < 0, flat 0
+     * (a sphere of radius r gives 1 / r). Cotangent Laplace-Beltrami with mixed areas per sculpt
+     * vertex, interpolated at the hit; 0 on open borders. */
+    CRUTH_BAKE_MAP_CURVATURE = 1 << 4,
+    /* Cavity, 0..1, 1 = open: 1 - clamp(-H * R, 0, 1), R = 0.5% of the sculpt's diagonal, so it is
+     * black where the surface curves inward with a radius of R or less; convex and flat stay 1. */
+    CRUTH_BAKE_MAP_CAVITY = 1 << 5,
 };
 
 typedef struct CruthBakeOptions {
@@ -465,13 +472,17 @@ typedef struct CruthBakeReport {
     uint32_t maps;      /* CRUTH_BAKE_MAP_* bits baked */
     float max_distance; /* cage distance used */
     float height_min, height_max; /* height map range (0 when not baked) */
+    float curvature_scale; /* the |H| that maps to white (and -H to black) in the curvature
+                              preview and PNG: decode H = (2 * value - 1) * curvature_scale,
+                              value in 0..1. The 99th percentile of |H| over the sculpt's
+                              vertices, at least 1 / its diagonal. 0 when not baked. */
     bool self_bake; /* the document has one level: the base was baked onto itself, so
                        the maps are flat. Add detail levels, or retopologise with Keep
                        Detail, first. */
     bool uv_stale;  /* seams changed after the unwrap this bake used */
 } CruthBakeReport;
 
-/* 2048, normal + height + AO, 32 AO samples, auto distance. */
+/* 2048, normal + height + AO, 32 AO samples, auto distance (curvature and cavity are opt-in). */
 CruthBakeOptions cruth_bake_options_default(void);
 /* Bakes the most detailed level onto level 0 with the stored UVs. Does not change
  * the document or its history. No UVs yet: CRUTH_ERROR_INVALID_ARGUMENT (and
@@ -480,14 +491,17 @@ CruthStatus cruth_document_bake(CruthDocument* doc, const CruthBakeOptions* opti
 CruthBakeReport cruth_bake_report(const CruthBake* bake);
 /* Writes texture_size * texture_size * 4 bytes of 8-bit RGBA (rows top-down,
  * v = 1 at the top) for one map (a single CRUTH_BAKE_MAP_* bit) and tile.
- * Normal: RGB as stored. AO: grey. Height (grey) and VDM (RGB): each channel is
- * round(255 * (0.5 + value / (2 * m))), m = the largest |value| in that image, so
- * 128 is no offset. Alpha is 255. */
+ * Normal: RGB as stored. AO and cavity: grey. Height (grey) and VDM (RGB): each
+ * channel is round(255 * (0.5 + value / (2 * m))), m = the largest |value| in that
+ * image, so 128 is no offset. Curvature: grey, the same with m = the report's
+ * curvature_scale (clamped, so spikes saturate; 128 is flat). Alpha is 255. */
 CruthStatus cruth_bake_copy_rgba8(const CruthBake* bake, uint32_t map, int32_t tile, uint8_t* out,
                                   size_t byte_capacity);
 /* Writes <name>.obj (triangles with vt and vn, as baked) and the maps into an
  * existing directory: <name>_normal.png (16-bit), <name>_ao.png (8-bit),
- * <name>_height.exr and <name>_vdm.exr (32-bit float); with more than one tile,
+ * <name>_height.exr and <name>_vdm.exr (32-bit float), <name>_curvature.png
+ * (16-bit grey, 0.5 + H / (2 * curvature_scale), clamped) and <name>_cavity.png
+ * (8-bit grey); with more than one tile,
  * <name>_<map>.<1001 + tile>.<ext>. file_count is nullable. */
 CruthStatus cruth_bake_export(const CruthBake* bake, const char* directory, const char* name, uint64_t* file_count);
 void cruth_bake_destroy(CruthBake* bake);

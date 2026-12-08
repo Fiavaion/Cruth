@@ -18,6 +18,8 @@ const char* bake_map_name(BakeMap map) {
         case BakeMap::Height: return "height";
         case BakeMap::VectorDisplacement: return "vdm";
         case BakeMap::AmbientOcclusion: return "ao";
+        case BakeMap::Curvature: return "curvature";
+        case BakeMap::Cavity: return "cavity";
     }
     return "map";
 }
@@ -25,7 +27,7 @@ const char* bake_map_name(BakeMap map) {
 namespace {
 
 int channels_of(BakeMap map) {
-    return map == BakeMap::Height || map == BakeMap::AmbientOcclusion ? 1 : 3;
+    return map == BakeMap::TangentNormal || map == BakeMap::ObjectNormal || map == BakeMap::VectorDisplacement ? 3 : 1;
 }
 
 struct LowTriangle {
@@ -52,6 +54,73 @@ float hash01(std::uint32_t x) {
 
 }  // namespace
 
+std::vector<float> vertex_mean_curvature(const Mesh& mesh) {
+    const std::size_t V = mesh.vertex_count();
+    std::vector<float> H(V, 0.0f);
+    const std::vector<Index> tri = mesh.triangulated_indices();
+    const std::size_t T = tri.size() / 3;
+
+    // Vertex -> incident triangles (compressed rows), so the pass below gathers per vertex without races.
+    std::vector<Index> offsets(V + 1, 0);
+    auto valid = [&](std::size_t t) { return tri[3 * t] < V && tri[3 * t + 1] < V && tri[3 * t + 2] < V; };
+    for (std::size_t t = 0; t < T; ++t) {
+        if (!valid(t)) continue;
+        for (int k = 0; k < 3; ++k) ++offsets[tri[3 * t + k] + 1];
+    }
+    for (std::size_t v = 0; v < V; ++v) offsets[v + 1] += offsets[v];
+    std::vector<Index> incident(offsets[V]);
+    {
+        std::vector<Index> cursor(offsets.begin(), offsets.end() - 1);
+        for (std::size_t t = 0; t < T; ++t) {
+            if (!valid(t)) continue;
+            for (int k = 0; k < 3; ++k) incident[cursor[tri[3 * t + k]]++] = Index(t);
+        }
+    }
+
+    parallel_for(V, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t v = begin; v < end; ++v) {
+            Vec3 sum{0, 0, 0}, normal{0, 0, 0};
+            float area = 0;
+            // Each neighbour of an interior manifold vertex appears in exactly two incident triangles, so the
+            // XOR of all neighbours is 0; a vertex on an open border leaves its two border neighbours.
+            Index border = 0;
+            for (Index r = offsets[v]; r < offsets[v + 1]; ++r) {
+                const std::size_t t = incident[r];
+                const int c = tri[3 * t] == v ? 0 : (tri[3 * t + 1] == v ? 1 : 2);
+                const Index j = tri[3 * t + (c + 1) % 3], k = tri[3 * t + (c + 2) % 3];
+                border ^= j ^ k;
+                const Vec3 pi = mesh.positions[v], pj = mesh.positions[j], pk = mesh.positions[k];
+                const Vec3 eij = pj - pi, eik = pk - pi, ejk = pk - pj;
+                const Vec3 cr = cross(eij, eik);
+                const float twice_area = length(cr);
+                if (!(twice_area > 1e-30f)) continue;  // degenerate (or NaN): no contribution
+                normal += cr;
+                const float cot_j = std::clamp(dot(eij * -1.0f, ejk) / twice_area, -kCurvatureMaxCot, kCurvatureMaxCot);
+                const float cot_k = std::clamp(dot(eik, ejk) / twice_area, -kCurvatureMaxCot, kCurvatureMaxCot);
+                sum += eij * cot_k + eik * cot_j;
+                // Mixed area: Voronoi for non-obtuse triangles, else half or a quarter of the triangle.
+                const float tri_area = 0.5f * twice_area;
+                if (dot(eij, eik) < 0) area += 0.5f * tri_area;
+                else if (cot_j < 0 || cot_k < 0) area += 0.25f * tri_area;
+                else area += 0.125f * (length_squared(eij) * cot_k + length_squared(eik) * cot_j);
+            }
+            const float nl = length(normal);
+            if (border != 0 || !(area > 0) || !(nl > 0)) continue;
+            const float h = -dot(sum, normal) / (4.0f * area * nl);
+            H[v] = std::isfinite(h) ? h : 0.0f;
+        }
+    });
+    return H;
+}
+
+Image encode_curvature(const BakedMap& map) {
+    if (map.map != BakeMap::Curvature) return {};
+    Image out = map.image;
+    const float scale = map.scale > 0 ? map.scale : 1.0f;
+    for (float& v : out.pixels) v = std::isfinite(v) ? std::clamp(0.5f + v / (2.0f * scale), 0.0f, 1.0f) : 0.5f;
+    return out;
+}
+
 Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh& high, std::span<const BakeMap> maps,
                                    const BakeOptions& options, BakeStats* stats) {
     if (!uv.matches(low)) return Error{ErrorCode::InvalidArgument, "bake: the low mesh has no matching UV set"};
@@ -65,6 +134,28 @@ Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh&
     const float diagonal = length(high.bounds().size());
     const float reach = options.max_distance > 0 ? options.max_distance : 0.03f * diagonal;
     const float ao_reach = options.ao_distance > 0 ? options.ao_distance : 0.15f * diagonal;
+
+    // Curvature of the high surface, only when a map needs it.
+    std::vector<float> curvature;
+    float curvature_scale = 0;
+    const float cavity_radius = options.cavity_radius > 0 ? options.cavity_radius : 0.005f * diagonal;
+    if (std::find(maps.begin(), maps.end(), BakeMap::Curvature) != maps.end() ||
+        std::find(maps.begin(), maps.end(), BakeMap::Cavity) != maps.end()) {
+        curvature = vertex_mean_curvature(high);
+        if (options.curvature_scale > 0) {
+            curvature_scale = options.curvature_scale;
+        } else {
+            // 99th percentile, so a few spikes (creases, noise) do not flatten the map to grey.
+            std::vector<float> magnitude(curvature.size());
+            for (std::size_t i = 0; i < curvature.size(); ++i) magnitude[i] = std::abs(curvature[i]);
+            if (!magnitude.empty()) {
+                const auto nth = magnitude.begin() + std::ptrdiff_t(magnitude.size() * 99 / 100);
+                std::nth_element(magnitude.begin(), nth, magnitude.end());
+                curvature_scale = *nth;
+            }
+            curvature_scale = std::max(curvature_scale, diagonal > 0 ? 1.0f / diagonal : 1.0f);
+        }
+    }
 
     // Low triangles with tile-local UVs. The tile index is clamped so no UV,
     // however far out (or NaN), can drive the per-tile allocation.
@@ -128,14 +219,14 @@ Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh&
         }
         if (!any) continue;
 
-        // Background takes each map's neutral value: flat normal, open AO, zero offset.
+        // Background takes each map's neutral value: flat normal, open AO and cavity, zero offset and curvature.
         std::vector<Image> images;
         for (BakeMap m : maps) {
             Image img(res, res, channels_of(m));
             if (m == BakeMap::TangentNormal || m == BakeMap::ObjectNormal) {
                 const float flat[3] = {0.5f, 0.5f, m == BakeMap::TangentNormal ? 1.0f : 0.5f};
                 for (std::size_t i = 0; i < img.pixels.size(); ++i) img.pixels[i] = flat[i % 3];
-            } else if (m == BakeMap::AmbientOcclusion) {
+            } else if (m == BakeMap::AmbientOcclusion || m == BakeMap::Cavity) {
                 std::fill(img.pixels.begin(), img.pixels.end(), 1.0f);
             }
             images.push_back(std::move(img));
@@ -196,6 +287,9 @@ Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh&
                                            high_normals[ht[2]] * hit->v);
                         if (length_squared(N) == 0) N = hit->normal;
                         const Vec3 D = hit->position - p;
+                        const float H = curvature.empty() ? 0.0f
+                                                          : curvature[ht[0]] * hb0 + curvature[ht[1]] * hit->u +
+                                                                curvature[ht[2]] * hit->v;
 
                         for (std::size_t mi = 0; mi < maps.size(); ++mi) {
                             Image& img = images[mi];
@@ -241,6 +335,8 @@ Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh&
                                     px[0] = float(open) / float(s);
                                     break;
                                 }
+                                case BakeMap::Curvature: px[0] = H; break;
+                                case BakeMap::Cavity: px[0] = 1.0f - std::clamp(-H * cavity_radius, 0.0f, 1.0f); break;
                             }
                         }
                     }
@@ -291,7 +387,9 @@ Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh&
             }
         }
 
-        for (std::size_t mi = 0; mi < maps.size(); ++mi) out.push_back({maps[mi], tile, std::move(images[mi])});
+        for (std::size_t mi = 0; mi < maps.size(); ++mi) {
+            out.push_back({maps[mi], tile, std::move(images[mi]), maps[mi] == BakeMap::Curvature ? curvature_scale : 0.0f});
+        }
         for (int y = 0; y < res; ++y) {
             covered_total += covered[std::size_t(y)];
             miss_total += misses[std::size_t(y)];
