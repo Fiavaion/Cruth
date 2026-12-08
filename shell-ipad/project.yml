@@ -105,6 +105,10 @@ targets:
           - $(inherited)
           - EIGEN_MPL2_ONLY
           - QUADRIFLOW_NO_EXTERNAL_SAT
+          # The baker's GPU occlusion: core/src/gpu_occlusion_metal.mm (Objective-C++,
+          # ARC) is the backend and the stub in gpu_occlusion.cpp compiles to nothing.
+          - CRUTH_HAS_METAL=1
+        CLANG_ENABLE_OBJC_ARC: YES
         # Resolve includes through HEADER_SEARCH_PATHS only: core and QuadriFlow
         # both have a subdivide.hpp, which a header map would make ambiguous.
         USE_HEADERMAP: NO

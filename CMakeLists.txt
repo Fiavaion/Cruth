@@ -12,6 +12,15 @@ endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# The Metal backend of the baker's GPU occlusion is Objective-C++, built only
+# with Apple's Clang (GCC cannot build against Apple frameworks).
+if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  enable_language(OBJCXX)
+  set(CRUTH_HAS_METAL ON)
+else()
+  set(CRUTH_HAS_METAL OFF)
+endif()
+
 add_library(cruth_warnings INTERFACE)
 if(MSVC)
   target_compile_options(cruth_warnings INTERFACE /W4 $<$<BOOL:${CRUTH_WARNINGS_AS_ERRORS}>:/WX>)

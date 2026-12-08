@@ -1081,6 +1081,7 @@ CruthBakeOptions cruth_bake_options_default(void) {
     o.maps = CRUTH_BAKE_MAP_NORMAL | CRUTH_BAKE_MAP_HEIGHT | CRUTH_BAKE_MAP_AO;
     o.ao_samples = 32;
     o.max_distance = 0;
+    o.use_gpu = false;
     return o;
 }
 
@@ -1098,6 +1099,7 @@ CruthStatus cruth_document_bake(CruthDocument* doc, const CruthBakeOptions* opti
         b.resolution = o.texture_size;
         b.ao_samples = o.ao_samples;
         b.max_distance = o.max_distance;
+        b.use_gpu = o.use_gpu;
         b.maps.clear();
         for (uint32_t bit : kBakeMapBits) {
             if (o.maps & bit) b.maps.push_back(bake_map_of(bit));
@@ -1122,6 +1124,7 @@ CruthBakeReport cruth_bake_report(const CruthBake* bake) {
     r.max_distance = a.stats.max_distance;
     r.self_bake = a.self_bake;
     r.uv_stale = a.uv_stale;
+    r.ao_on_gpu = a.stats.ao_on_gpu;
     bool first = true;
     for (const auto& m : a.maps) {
         for (uint32_t bit : kBakeMapBits) {

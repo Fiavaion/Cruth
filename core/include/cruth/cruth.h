@@ -453,6 +453,8 @@ typedef struct CruthBakeOptions {
     uint32_t maps;        /* CRUTH_BAKE_MAP_* bits, at least one */
     int32_t ao_samples;   /* 1..256 */
     float max_distance;   /* cage offset and ray range; 0 = auto (3% of the sculpt's diagonal) */
+    bool use_gpu;         /* trace ambient occlusion on the GPU when it can (Metal ray tracing);
+                             anything it cannot finish runs on the CPU. Default false. */
 } CruthBakeOptions;
 
 typedef struct CruthBakeReport {
@@ -469,9 +471,10 @@ typedef struct CruthBakeReport {
                        the maps are flat. Add detail levels, or retopologise with Keep
                        Detail, first. */
     bool uv_stale;  /* seams changed after the unwrap this bake used */
+    bool ao_on_gpu; /* AO was baked and every AO texel was traced on the GPU */
 } CruthBakeReport;
 
-/* 2048, normal + height + AO, 32 AO samples, auto distance. */
+/* 2048, normal + height + AO, 32 AO samples, auto distance, CPU only. */
 CruthBakeOptions cruth_bake_options_default(void);
 /* Bakes the most detailed level onto level 0 with the stored UVs. Does not change
  * the document or its history. No UVs yet: CRUTH_ERROR_INVALID_ARGUMENT (and

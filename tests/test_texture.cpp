@@ -13,6 +13,7 @@
 #include "cruth/bake.hpp"
 #include "cruth/bvh.hpp"
 #include "cruth/document.hpp"
+#include "cruth/gpu_occlusion.hpp"
 #include "cruth/image_io.hpp"
 #include "cruth/mesh_io.hpp"
 #include "cruth/primitives.hpp"
@@ -748,4 +749,143 @@ TEST(unwrap_reports_unmet_padding) {
     REQUIRE(auto_unwrap(make_quad_sphere(4, 1.0f), {}, &ok).is_ok());
     CHECK(ok.padding_met);
     CHECK(ok.padding_texels >= float(UnwrapOptions{}.padding_texels) * 0.999f);
+}
+
+namespace {
+
+// A grooved sphere under a plate: the plate shades the top, the groove its
+// walls. Real occlusion over a wide range of values, to compare the AO paths.
+struct OcclusionScene {
+    Mesh low = make_quad_sphere(3, 1.0f);
+    Mesh high;
+    UVSet uv;
+};
+
+OcclusionScene occlusion_scene() {
+    OcclusionScene s;
+    s.high = make_quad_sphere(5, 1.0f);
+    for (auto& p : s.high.positions) {
+        if (std::abs(p.y) < 0.12f) p = p * 0.85f;  // a deep groove round the equator
+    }
+    const Index base = Index(s.high.positions.size());
+    const int n = 8;
+    for (int j = 0; j <= n; ++j) {
+        for (int i = 0; i <= n; ++i) {
+            s.high.add_vertex({-1.5f + 3.0f * float(i) / n, 1.25f, -1.5f + 3.0f * float(j) / n});
+        }
+    }
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            const Index a = base + Index(j * (n + 1) + i);
+            s.high.add_face({a, a + Index(n + 1), a + Index(n + 2), a + 1});
+        }
+    }
+    UnwrapOptions uo;
+    uo.resolution = 128;
+    auto uv = auto_unwrap(s.low, uo);
+    if (uv) s.uv = std::move(uv).value();
+    return s;
+}
+
+bool gpu_occlusion_available() {
+    static const bool available = GpuOcclusion::create(TriangleBVH(make_cube())).is_ok();
+    return available;
+}
+
+struct AoDifference {
+    double mean = 0, max = 0;
+    std::size_t differing = 0;
+};
+
+AoDifference ao_difference(const Image& a, const Image& b) {
+    AoDifference d;
+    for (std::size_t i = 0; i < a.pixels.size(); ++i) {
+        const double e = std::abs(double(a.pixels[i]) - double(b.pixels[i]));
+        d.mean += e;
+        d.max = std::max(d.max, e);
+        d.differing += e > 0;
+    }
+    if (!a.pixels.empty()) d.mean /= double(a.pixels.size());
+    return d;
+}
+
+}  // namespace
+
+// The GPU traces the CPU's sample directions, so the two AO maps agree up to
+// rays that graze an edge (rounding in the directions and the intersectors).
+TEST(bake_ao_on_gpu_agrees_with_the_cpu) {
+    const OcclusionScene s = occlusion_scene();
+    REQUIRE(s.uv.matches(s.low));
+    const BakeMap maps[] = {BakeMap::AmbientOcclusion};
+    BakeOptions o{.resolution = 128, .padding = 0, .ao_samples = 32};
+    BakeStats cpu_stats;
+    auto cpu = bake(s.low, s.uv, s.high, maps, o, &cpu_stats);
+    REQUIRE(cpu.is_ok());
+    CHECK(!cpu_stats.ao_on_gpu);
+    CHECK_EQ(cpu_stats.ao_gpu_texels, 0u);
+    const Image& ref = cpu.value()[0].image;
+    float lowest = 1;
+    for (float v : ref.pixels) lowest = std::min(lowest, v);
+    CHECK(lowest < 0.5f);  // the scene really is occluded
+
+    o.use_gpu = true;
+    BakeStats gpu_stats;
+    auto gpu = bake(s.low, s.uv, s.high, maps, o, &gpu_stats);
+    REQUIRE(gpu.is_ok());
+    if (!gpu_occlusion_available()) {
+        std::printf("  note: no GPU occlusion backend here; only the CPU fallback was checked\n");
+        CHECK(!gpu_stats.ao_on_gpu);
+        CHECK(gpu.value()[0].image.pixels == ref.pixels);
+        return;
+    }
+    CHECK(gpu_stats.ao_on_gpu);
+    CHECK_EQ(gpu_stats.ao_gpu_texels, cpu_stats.texels - cpu_stats.misses);
+    const AoDifference d = ao_difference(gpu.value()[0].image, ref);
+    std::printf("  GPU vs CPU AO: mean |diff| %.6f, max %.4f, %zu of %zu texels differ\n", d.mean, d.max, d.differing,
+                ref.pixels.size());
+    // Measured on an M5 Pro: identical. A mistake in the direction port (sin and cos
+    // swapped) gives a mean of 0.004, so the bound keeps a clear margin both ways.
+    CHECK(d.mean < 0.0005);
+    CHECK(d.max <= 0.1251);  // at most 4 of 32 rays
+}
+
+// A GPU that fails part-way (a command buffer ending in error, as when iOS
+// sends the app to the background) leaves the rest to the CPU.
+TEST(bake_ao_falls_back_to_the_cpu_when_the_gpu_fails) {
+    const OcclusionScene s = occlusion_scene();
+    REQUIRE(s.uv.matches(s.low));
+    const BakeMap maps[] = {BakeMap::TangentNormal, BakeMap::AmbientOcclusion};
+    BakeOptions o{.resolution = 128, .ao_samples = 16};
+    BakeStats cpu_stats;
+    auto cpu = bake(s.low, s.uv, s.high, maps, o, &cpu_stats);
+    REQUIRE(cpu.is_ok());
+    o.use_gpu = true;
+
+    // Failing at the first chunk: nothing is traced on the GPU, so the maps are the CPU's exactly.
+    set_gpu_occlusion_test_hooks({.max_chunk_points = 512, .fail_after_chunks = 0});
+    BakeStats first;
+    auto at_once = bake(s.low, s.uv, s.high, maps, o, &first);
+    REQUIRE(at_once.is_ok());
+    CHECK(!first.ao_on_gpu);
+    CHECK_EQ(first.ao_gpu_texels, 0u);
+    CHECK(at_once.value()[0].image.pixels == cpu.value()[0].image.pixels);
+    CHECK(at_once.value()[1].image.pixels == cpu.value()[1].image.pixels);
+
+    // Failing after two chunks: those texels come from the GPU, all the rest from the CPU.
+    set_gpu_occlusion_test_hooks({.max_chunk_points = 512, .fail_after_chunks = 2});
+    BakeStats part;
+    auto partway = bake(s.low, s.uv, s.high, maps, o, &part);
+    set_gpu_occlusion_test_hooks({});
+    REQUIRE(partway.is_ok());
+    CHECK(!part.ao_on_gpu);
+    CHECK(partway.value()[0].image.pixels == cpu.value()[0].image.pixels);
+    if (!gpu_occlusion_available()) {
+        std::printf("  note: no GPU occlusion backend here; the part-way failure was not exercised\n");
+        CHECK(partway.value()[1].image.pixels == cpu.value()[1].image.pixels);
+        return;
+    }
+    CHECK_EQ(part.ao_gpu_texels, 1024u);
+    const AoDifference d = ao_difference(partway.value()[1].image, cpu.value()[1].image);
+    CHECK(d.mean < 0.0005);
+    CHECK(d.max <= 0.25);
 }
