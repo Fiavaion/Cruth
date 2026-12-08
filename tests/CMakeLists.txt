@@ -10,6 +10,7 @@ add_executable(cruth_tests
   c_header_check.c
 )
 target_link_libraries(cruth_tests PRIVATE Cruth::core cruth_warnings)
+target_compile_definitions(cruth_tests PRIVATE CRUTH_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 set_target_properties(cruth_tests PROPERTIES CXX_EXTENSIONS OFF C_STANDARD 11 C_STANDARD_REQUIRED ON)
 add_test(NAME core COMMAND cruth_tests)
 

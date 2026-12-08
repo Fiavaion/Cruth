@@ -15,6 +15,7 @@
 #include <memory>
 
 #include "cruth/half_edge.hpp"
+#include "cruth/subdivide.hpp"
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
@@ -35,8 +36,14 @@ constexpr std::uint64_t kMaxFileBytes = std::uint64_t(2) << 30;
 
 using Tag = std::array<char, 4>;
 constexpr Tag kMeta{'M', 'E', 'T', 'A'}, kBase{'B', 'A', 'S', 'E'}, kLevel{'L', 'E', 'V', 'L'},
-    kMask{'M', 'A', 'S', 'K'}, kUv{'U', 'V', 'S', 'T'}, kGuides{'G', 'U', 'I', 'D'}, kCage{'C', 'A', 'G', 'E'},
-    kEnd{'E', 'N', 'D', ' '};
+    kSparseLevel{'S', 'L', 'V', 'L'}, kMask{'M', 'A', 'S', 'K'}, kUv{'U', 'V', 'S', 'T'}, kGuides{'G', 'U', 'I', 'D'},
+    kCage{'C', 'A', 'G', 'E'}, kEnd{'E', 'N', 'D', ' '};
+
+// A run of consecutive vertices a sparse level stores: [first, first + count).
+struct Run {
+    std::uint32_t first = 0, count = 0;
+};
+static_assert(sizeof(Run) == 8, "runs are written as two packed u32");
 
 // CRC-32 (IEEE, as zlib and PNG), slicing by 8: dense stacks run to tens of megabytes.
 struct CrcTables {
@@ -101,11 +108,11 @@ private:
 // checksum covers tag, flags and length too, so a damaged tag cannot turn a
 // known chunk into an unknown one that is silently skipped.
 template <typename Fill>
-void chunk(std::string& out, const Tag& tag, Fill&& fill) {
+void chunk(std::string& out, const Tag& tag, Fill&& fill, std::uint32_t flags = 0) {
     const std::size_t chunk_at = out.size();
     out.append(tag.data(), 4);
     Writer w(out);
-    w.u32(0);  // flags
+    w.u32(flags);
     const std::size_t length_at = out.size();
     w.u64(0);
     const std::size_t start = out.size();
@@ -120,6 +127,28 @@ void write_topology(Writer& w, const Mesh& m) {
     w.u32(static_cast<std::uint32_t>(m.corner_count()));
     for (std::size_t f = 0; f < m.face_count(); ++f) w.u32(static_cast<std::uint32_t>(m.face_size(f)));
     w.raw(m.face_indices().data(), m.corner_count() * sizeof(Index));
+}
+
+// The vertices of `level` whose positions differ bitwise from `subdivided`
+// (what the reader rebuilds), as maximal runs; nullopt when writing them
+// sparse would not be smaller than writing the level dense.
+std::optional<std::vector<Run>> sparse_runs(const std::vector<Vec3>& level, const std::vector<Vec3>& subdivided) {
+    if (level.size() != subdivided.size()) return std::nullopt;
+    const std::uint64_t dense_bytes = 8 + std::uint64_t(level.size()) * sizeof(Vec3);
+    std::uint64_t sparse_bytes = 12;  // level, vertex count, run count
+    std::vector<Run> runs;
+    for (std::size_t i = 0; i < level.size(); ++i) {
+        if (std::memcmp(&level[i], &subdivided[i], sizeof(Vec3)) == 0) continue;
+        if (!runs.empty() && runs.back().first + runs.back().count == i) {
+            ++runs.back().count;
+        } else {
+            runs.push_back({static_cast<std::uint32_t>(i), 1});
+            sparse_bytes += sizeof(Run);
+        }
+        sparse_bytes += sizeof(Vec3);
+        if (sparse_bytes >= dense_bytes) return std::nullopt;  // stop early: dense it is
+    }
+    return runs;
 }
 
 // ------------------------------------------------------------------ reading
@@ -187,12 +216,21 @@ Result<Mesh> read_topology(Reader& r, std::size_t vertices, const char* what) {
     return m;
 }
 
+// One level as read: LEVL stores every vertex, SLVL only the runs that differ
+// from the subdivision of the level below.
+struct StoredLevel {
+    bool present = false, sparse = false;
+    std::uint32_t vertices = 0;   // the level's vertex count
+    std::vector<Run> runs;        // sparse only
+    std::vector<Vec3> positions;  // every vertex, or (sparse) the runs' vertices in order
+};
+
 struct Parsed {
     bool meta = false, base = false, mask = false, uv = false, guides = false, cage = false, end = false;
     std::uint32_t level_count = 0, level = 0, flags = 0;
     std::uint32_t base_vertices = 0;
     Mesh base_mesh;
-    std::vector<std::optional<std::vector<Vec3>>> levels;
+    std::vector<StoredLevel> levels;
     std::vector<float> mask_values;
     Document::UvState uv_state;
     std::vector<std::vector<Vec3>> guide_strokes;
@@ -223,13 +261,42 @@ Status parse_level(Reader& r, Parsed& p) {
     std::uint32_t k = 0, n = 0;
     if (!r.u32(k) || !r.u32(n)) return parse_error("LEVL is cut short");
     if (k >= p.level_count) return parse_error("LEVL for a level beyond the level count");
-    if (p.levels[k]) return parse_error("level " + std::to_string(k) + " appears twice");
-    std::vector<Vec3> positions;
-    if (!r.elements(positions, n)) return parse_error("level " + std::to_string(k) + " is cut short");
-    for (Vec3 v : positions) {
+    if (p.levels[k].present) return parse_error("level " + std::to_string(k) + " appears twice");
+    StoredLevel& level = p.levels[k];
+    if (!r.elements(level.positions, n)) return parse_error("level " + std::to_string(k) + " is cut short");
+    for (Vec3 v : level.positions) {
         if (!finite(v)) return parse_error("level " + std::to_string(k) + " has a position that is not finite");
     }
-    p.levels[k] = std::move(positions);
+    level.present = true;
+    level.vertices = n;
+    return Status::ok();
+}
+
+Status parse_sparse_level(Reader& r, Parsed& p) {
+    if (!p.meta) return parse_error("SLVL before META");
+    std::uint32_t k = 0, n = 0, run_count = 0;
+    if (!r.u32(k) || !r.u32(n) || !r.u32(run_count)) return parse_error("SLVL is cut short");
+    const std::string name = "level " + std::to_string(k);
+    if (k == 0) return parse_error("level 0 is stored sparse; it must be stored in full");
+    if (k >= p.level_count) return parse_error("SLVL for a level beyond the level count");
+    if (p.levels[k].present) return parse_error(name + " appears twice");
+    StoredLevel& level = p.levels[k];
+    if (!r.elements(level.runs, run_count)) return parse_error(name + " run table is cut short");
+    std::uint64_t end = 0, stored = 0;  // end of the previous run
+    for (const Run& run : level.runs) {
+        if (run.count == 0) return parse_error(name + " has an empty run");
+        if (run.first < end) return parse_error(name + " runs overlap or are out of order");
+        end = std::uint64_t(run.first) + run.count;
+        if (end > n) return parse_error(name + " has a run beyond its vertex count");
+        stored += run.count;
+    }
+    if (!r.elements(level.positions, stored)) return parse_error(name + " stored positions are cut short");
+    for (Vec3 v : level.positions) {
+        if (!finite(v)) return parse_error(name + " has a position that is not finite");
+    }
+    level.present = true;
+    level.sparse = true;
+    level.vertices = n;
     return Status::ok();
 }
 
@@ -330,8 +397,8 @@ Status check_level_counts(const Parsed& p) {
         e = next_e;
         f = next_f;
         c = 4 * next_f;
-        if (p.levels[k]->size() != v) {
-            return parse_error("level " + std::to_string(k) + " has " + std::to_string(p.levels[k]->size()) +
+        if (p.levels[k].vertices != v) {
+            return parse_error("level " + std::to_string(k) + " has " + std::to_string(p.levels[k].vertices) +
                                " vertices, its topology needs " + std::to_string(v));
         }
     }
@@ -341,20 +408,33 @@ Status check_level_counts(const Parsed& p) {
 Result<ProjectSnapshot> assemble(Parsed& p) {
     if (!p.meta || !p.base) return parse_error("META or BASE chunk missing");
     for (std::uint32_t k = 0; k < p.level_count; ++k) {
-        if (!p.levels[k]) return parse_error("level " + std::to_string(k) + " is missing");
+        if (!p.levels[k].present) return parse_error("level " + std::to_string(k) + " is missing");
     }
     if (p.base_mesh.face_count() == 0) return parse_error("the base level has no faces");
-    if (p.base_vertices != p.levels[0]->size()) return parse_error("BASE and level 0 vertex counts differ");
-    p.base_mesh.positions = std::move(*p.levels[0]);
+    if (p.base_vertices != p.levels[0].vertices) return parse_error("BASE and level 0 vertex counts differ");
+    p.base_mesh.positions = std::move(p.levels[0].positions);
     auto counts = check_level_counts(p);
     if (!counts) return counts.error();
 
     MultiresStack stack(std::move(p.base_mesh));
     for (std::uint32_t k = 1; k < p.level_count; ++k) {
+        // add_level gives the subdivision of the level below as restored, which
+        // is what the writer compared a sparse level against.
         auto added = stack.add_level();
         if (!added) return parse_error("level " + std::to_string(k) + ": " + added.error().message);
-        if (stack.level(int(k)).vertex_count() != p.levels[k]->size()) return parse_error("level vertex count mismatch");
-        stack.restore_positions(int(k), std::move(*p.levels[k]));
+        StoredLevel& level = p.levels[k];
+        if (stack.level(int(k)).vertex_count() != level.vertices) return parse_error("level vertex count mismatch");
+        if (level.sparse) {
+            std::vector<Vec3> positions = stack.level(int(k)).positions;
+            std::size_t at = 0;
+            for (const Run& run : level.runs) {
+                std::copy_n(level.positions.begin() + std::ptrdiff_t(at), run.count,
+                            positions.begin() + std::ptrdiff_t(run.first));
+                at += run.count;
+            }
+            level.positions = std::move(positions);
+        }
+        stack.restore_positions(int(k), std::move(level.positions));
     }
     const Mesh& base = stack.level(0);
     const Mesh& current = stack.level(int(p.level));
@@ -425,8 +505,23 @@ bool is_project_path(std::string_view path) {
 std::string encode_project(const ProjectSnapshot& project) {
     const Document::Capture& d = project.document;
     const std::shared_ptr<const MultiresStack> stack = Document::folded_stack(d);
+    // Which levels go sparse: compare each level with the subdivision of the
+    // one below, one subdivided level in memory at a time. Level 0 is dense.
+    std::vector<std::optional<std::vector<Run>>> runs(std::size_t(stack->level_count()));
+    for (int k = 1; k < stack->level_count(); ++k) {
+        auto subdivided = subdivide_catmull_clark(stack->level(k - 1));
+        if (subdivided) runs[k] = sparse_runs(stack->level(k).positions, subdivided.value().positions);
+    }
     std::size_t estimate = 1024;
-    for (int k = 0; k < stack->level_count(); ++k) estimate += stack->level(k).vertex_count() * sizeof(Vec3) + 16;
+    for (int k = 0; k < stack->level_count(); ++k) {
+        std::size_t stored = stack->level(k).vertex_count();
+        if (runs[k]) {
+            stored = 0;
+            for (const Run& run : *runs[k]) stored += run.count;
+            estimate += runs[k]->size() * sizeof(Run);
+        }
+        estimate += stored * sizeof(Vec3) + 40;
+    }
     estimate += stack->level(0).corner_count() * 8 + stack->level(0).face_count() * 4 + d.mask.size() * 4;
     std::string out;
     out.reserve(estimate);
@@ -448,10 +543,24 @@ std::string encode_project(const ProjectSnapshot& project) {
         write_topology(w, base);
     });
     for (int k = 0; k < stack->level_count(); ++k) {
-        chunk(out, kLevel, [&](Writer& w) {
-            w.u32(static_cast<std::uint32_t>(k));
-            w.array(stack->level(k).positions);
-        });
+        const std::vector<Vec3>& positions = stack->level(k).positions;
+        if (!runs[k]) {
+            chunk(out, kLevel, [&](Writer& w) {
+                w.u32(static_cast<std::uint32_t>(k));
+                w.array(positions);
+            });
+            continue;
+        }
+        // Required, so a reader that does not know SLVL refuses the file as one from a newer Cruth.
+        chunk(
+            out, kSparseLevel,
+            [&](Writer& w) {
+                w.u32(static_cast<std::uint32_t>(k));
+                w.u32(static_cast<std::uint32_t>(positions.size()));
+                w.array(*runs[k]);
+                for (const Run& run : *runs[k]) w.raw(&positions[run.first], run.count * sizeof(Vec3));
+            },
+            kChunkRequired);
     }
     if (!d.mask.empty()) chunk(out, kMask, [&](Writer& w) { w.array(d.mask); });
     if (d.uv) {
@@ -509,7 +618,10 @@ std::string encode_project(const ProjectSnapshot& project) {
     return out;
 }
 
-Result<ProjectSnapshot> decode_project(std::string_view bytes) {
+namespace {
+
+// The header and every chunk, each checked on its own; assemble() checks how they fit together.
+Status parse_file(std::string_view bytes, Parsed& p) {
     if (bytes.size() < kHeaderBytes || std::memcmp(bytes.data(), kMagic, 8) != 0) {
         return Error{ErrorCode::UnsupportedFormat, "not a Cruth project file"};
     }
@@ -523,7 +635,6 @@ Result<ProjectSnapshot> decode_project(std::string_view bytes) {
                          std::to_string(kProjectFormatMajor) + ".x. Update Cruth to open it."};
     }
 
-    Parsed p;
     std::size_t at = kHeaderBytes;
     while (!p.end) {
         if (bytes.size() - at < kChunkHeaderBytes) return parse_error("cut short (no END chunk)");
@@ -560,6 +671,8 @@ Result<ProjectSnapshot> decode_project(std::string_view bytes) {
             if (s) s = parse_base(r, p);
         } else if (tag == kLevel) {
             s = parse_level(r, p);
+        } else if (tag == kSparseLevel) {
+            s = parse_sparse_level(r, p);
         } else if (tag == kMask) {
             s = once(p.mask);
             if (s) s = parse_mask(r, p);
@@ -578,9 +691,31 @@ Result<ProjectSnapshot> decode_project(std::string_view bytes) {
             return Error{ErrorCode::UnsupportedFormat,
                          "this project needs a newer Cruth (it uses chunk " + name + ")"};
         }  // else: an optional chunk from a newer minor version, skipped
-        if (!s) return s.error();
+        if (!s) return s;
     }
+    return Status::ok();
+}
+
+}  // namespace
+
+Result<ProjectSnapshot> decode_project(std::string_view bytes) {
+    Parsed p;
+    auto parsed = parse_file(bytes, p);
+    if (!parsed) return parsed.error();
     return assemble(p);
+}
+
+Result<std::vector<ProjectLevelStorage>> project_level_storage(std::string_view bytes) {
+    Parsed p;
+    auto parsed = parse_file(bytes, p);
+    if (!parsed) return parsed.error();
+    if (!p.meta) return parse_error("META chunk missing");
+    std::vector<ProjectLevelStorage> out;
+    for (const StoredLevel& level : p.levels) {
+        if (!level.present) return parse_error("level " + std::to_string(out.size()) + " is missing");
+        out.push_back({level.vertices, static_cast<std::uint32_t>(level.positions.size()), level.sparse});
+    }
+    return out;
 }
 
 Status save_project(const ProjectSnapshot& project, const std::string& path) {
