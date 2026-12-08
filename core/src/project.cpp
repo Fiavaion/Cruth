@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 
 #include "cruth/half_edge.hpp"
@@ -385,7 +386,7 @@ Status parse_cage(Reader& r, Parsed& p) {
 // per corner. Checked against the file before anything is subdivided.
 Status check_level_counts(const Parsed& p) {
     std::uint64_t v = p.base_mesh.vertex_count(), f = p.base_mesh.face_count(), c = p.base_mesh.corner_count();
-    std::uint64_t e = 0;
+    std::uint64_t e = 0, total = v;
     if (p.level_count > 1) {
         auto he = HalfEdgeMesh::build(p.base_mesh);
         if (!he) return parse_error("the base level cannot be subdivided: " + he.error().message);
@@ -400,6 +401,14 @@ Status check_level_counts(const Parsed& p) {
         if (p.levels[k].vertices != v) {
             return parse_error("level " + std::to_string(k) + " has " + std::to_string(p.levels[k].vertices) +
                                " vertices, its topology needs " + std::to_string(v));
+        }
+        // A sparse level costs a few bytes in the file whatever its size, so the
+        // file's length no longer bounds what loading it allocates: hold the
+        // levels to what a file of full levels could have held, and to 32-bit
+        // corner indices.
+        total += v;
+        if (total * sizeof(Vec3) > kMaxFileBytes || c > std::numeric_limits<std::uint32_t>::max()) {
+            return parse_error("level " + std::to_string(k) + " is larger than a project can hold");
         }
     }
     return Status::ok();
@@ -509,8 +518,9 @@ std::string encode_project(const ProjectSnapshot& project) {
     // one below, one subdivided level in memory at a time. Level 0 is dense.
     std::vector<std::optional<std::vector<Run>>> runs(std::size_t(stack->level_count()));
     for (int k = 1; k < stack->level_count(); ++k) {
-        auto subdivided = subdivide_catmull_clark(stack->level(k - 1));
-        if (subdivided) runs[k] = sparse_runs(stack->level(k).positions, subdivided.value().positions);
+        // The positions add_level gives on load, without building the level's faces again.
+        auto he = HalfEdgeMesh::build(stack->level(k - 1));
+        if (he) runs[k] = sparse_runs(stack->level(k).positions, catmull_clark_positions(he.value(), he.value().positions));
     }
     std::size_t estimate = 1024;
     for (int k = 0; k < stack->level_count(); ++k) {

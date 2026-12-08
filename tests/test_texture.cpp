@@ -1048,6 +1048,42 @@ TEST(bake_ao_on_gpu_agrees_with_the_cpu) {
     // swapped) gives a mean of 0.004, so the bound keeps a clear margin both ways.
     CHECK(d.mean < 0.0005);
     CHECK(d.max <= 0.1251);  // at most 4 of 32 rays
+
+    // In bands, as every bake of 1024 or more runs: the GPU traces one band
+    // while the CPU fills the next. The map is the same as in one band.
+    set_gpu_occlusion_test_hooks({.band_texels = 2048});  // 8 bands of 16 rows
+    BakeStats banded_stats;
+    auto banded = bake(s.low, s.uv, s.high, maps, o, &banded_stats);
+    set_gpu_occlusion_test_hooks({});
+    REQUIRE(banded.is_ok());
+    CHECK(banded_stats.ao_on_gpu);
+    CHECK_EQ(banded_stats.ao_gpu_texels, gpu_stats.ao_gpu_texels);
+    CHECK(banded.value()[0].image.pixels == gpu.value()[0].image.pixels);
+}
+
+// iOS ends an app that runs out of memory, so the backend asks how much is
+// free before it builds its ray-tracing structure and stays on the CPU when
+// the sculpt would not fit.
+TEST(bake_ao_stays_on_the_cpu_when_the_gpu_structure_would_not_fit) {
+    const OcclusionScene s = occlusion_scene();
+    REQUIRE(s.uv.matches(s.low));
+    const BakeMap maps[] = {BakeMap::AmbientOcclusion};
+    BakeOptions o{.resolution = 64, .padding = 0, .ao_samples = 8};
+    auto cpu = bake(s.low, s.uv, s.high, maps, o);
+    REQUIRE(cpu.is_ok());
+    o.use_gpu = true;
+    set_gpu_occlusion_test_hooks({.available_memory = std::uint64_t(300) << 20});  // 44 MB over the headroom
+    BakeStats roomy_stats;
+    auto roomy = bake(s.low, s.uv, s.high, maps, o, &roomy_stats);
+    set_gpu_occlusion_test_hooks({.available_memory = std::uint64_t(200) << 20});  // under the headroom
+    BakeStats tight_stats;
+    auto tight = bake(s.low, s.uv, s.high, maps, o, &tight_stats);
+    set_gpu_occlusion_test_hooks({});
+    REQUIRE(roomy.is_ok() && tight.is_ok());
+    CHECK(roomy_stats.ao_on_gpu == gpu_occlusion_available());
+    CHECK(!tight_stats.ao_on_gpu);
+    CHECK_EQ(tight_stats.ao_gpu_texels, 0u);
+    CHECK(tight.value()[0].image.pixels == cpu.value()[0].image.pixels);
 }
 
 // A GPU that fails part-way (a command buffer ending in error, as when iOS
@@ -1089,4 +1125,18 @@ TEST(bake_ao_falls_back_to_the_cpu_when_the_gpu_fails) {
     const AoDifference d = ao_difference(partway.value()[1].image, cpu.value()[1].image);
     CHECK(d.mean < 0.0005);
     CHECK(d.max <= 0.25);
+
+    // Failing in a later band, while the CPU is already filling the one after it.
+    set_gpu_occlusion_test_hooks({.max_chunk_points = 512, .fail_after_chunks = 6, .band_texels = 2048});
+    BakeStats late;
+    auto later = bake(s.low, s.uv, s.high, maps, o, &late);
+    set_gpu_occlusion_test_hooks({});
+    REQUIRE(later.is_ok());
+    CHECK(!late.ao_on_gpu);
+    // Six chunks reach into the third band (a band's last chunk is a short one).
+    CHECK(late.ao_gpu_texels > 1024u && late.ao_gpu_texels < cpu_stats.texels - cpu_stats.misses);
+    CHECK(later.value()[0].image.pixels == cpu.value()[0].image.pixels);
+    const AoDifference dl = ao_difference(later.value()[1].image, cpu.value()[1].image);
+    CHECK(dl.mean < 0.0005);
+    CHECK(dl.max <= 0.25);
 }

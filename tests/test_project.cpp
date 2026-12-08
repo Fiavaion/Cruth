@@ -16,6 +16,7 @@
 #include "cruth/cruth.h"
 #include "cruth/document.hpp"
 #include "cruth/primitives.hpp"
+#include "cruth/half_edge.hpp"
 #include "cruth/project.hpp"
 #include "cruth/retopo.hpp"
 #include "test.hpp"
@@ -656,6 +657,37 @@ TEST(project_format_0_1_file_still_loads_bit_exactly) {
     auto again = decode_project(resaved);
     REQUIRE(ok(again));
     CHECK(same_stack(st, *again.value().document.stack));
+}
+
+// A sparse level with no runs is a few bytes whatever its size, so a small file
+// can claim levels of billions of vertices: refused before anything is built.
+TEST(project_refuses_levels_too_large_to_hold) {
+    Document doc(make_quad_sphere(6, 1.0f));  // 24,576 faces
+    REQUIRE(doc.subdivide(1).is_ok());
+    std::string bytes = encode_project({doc.capture(), {}, {}});
+    REQUIRE(ok(decode_project(bytes)));
+
+    // Claim 8 levels: each further one as an empty SLVL with the vertex count its topology needs.
+    const Mesh& base = doc.capture().stack->level(0);
+    auto he = HalfEdgeMesh::build(base);
+    REQUIRE(he.is_ok());
+    std::uint64_t v = base.vertex_count(), f = base.face_count(), e = he.value().edge_count(), c = base.corner_count();
+    for (std::uint32_t k = 1; k < 8; ++k) {
+        const std::uint64_t next_v = v + f + e, next_e = 2 * e + c, next_f = c;
+        v = next_v, e = next_e, f = next_f, c = 4 * next_f;
+        REQUIRE(v <= 0xFFFFFFFFu);
+        if (k >= 2) bytes = insert_chunk(bytes, "SLVL", 1, u32s({k, std::uint32_t(v), 0}));
+    }
+    for (std::size_t at : chunk_offsets(bytes)) {
+        if (std::memcmp(bytes.data() + at, "META", 4) != 0) continue;
+        const std::uint32_t levels = 8;
+        std::memcpy(bytes.data() + at + 16, &levels, 4);
+    }
+    fix_checksums(bytes);
+    CHECK(bytes.size() < (std::size_t(4) << 20));  // a few MB on disk, 536M vertices claimed
+    auto r = decode_project(bytes);
+    REQUIRE(!r.is_ok());
+    CHECK(r.error().message.find("larger than a project can hold") != std::string::npos);
 }
 
 TEST(project_refuses_bad_sparse_levels) {

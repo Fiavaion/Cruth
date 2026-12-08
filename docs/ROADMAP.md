@@ -62,6 +62,9 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 - [x] Import asks before replacing the sculpt, as New Sculpt and Open Project do; unwrap and project files allow at most 4 UDIM tiles (`kMaxUvTiles`)
 - [x] Curvature and cavity bakes (K-01), core to shell: `BakeMap::Curvature` is the sculpt's signed mean curvature at the ray hit (cotangent Laplace–Beltrami over mixed Voronoi areas, convex positive, in 1/units), exported as a 16-bit PNG, 0.5-biased, with its scale (the 99th percentile of |H| by default) in `CruthBakeReport.curvature_scale`; `BakeMap::Cavity` is 1 − clamp(−H·R, 0, 1) with R 0.5% of the sculpt's diagonal by default, as an 8-bit PNG. `cruth-cli bake --maps curvature,cavity`; optional Curvature and Cavity chips in the UV panel, off by default
 - [x] UDIM tiles in the shell's UV mode (U-04, K-02): a Tiles picker (1 to 4, remembered) for the next unwrap (the core never uses more tiles than there are charts, so no tile is empty, and the app says so when it used fewer); the layout picture shows every tile with its UDIM number (two side by side, three or four as a 2 × 2 grid); the baked preview samples the right tile from texture arrays capped at 2048 px a slice (about 107 MB for 4 tiles at 4096, against about 450 MB uncapped); Export writes a set of maps per tile. View Maps shows each baked map and tile as a picture with how to read it. Export Baked Asset and Export Game Asset stage their folder one level down, so a leftover copy no longer blocks the exporter
+- [x] Tangent-space multires detail (S-01): an edit below the top level no longer adds its subdivided displacement to the finer levels. Each finer level keeps its offset from the smooth surface of the level below in that surface's own frame (normal, and a tangent towards a fixed neighbour), so sculpted detail turns and travels with the form under it. The frame is orthonormal, so detail does not scale with the form. A vertex that was never displaced stays exactly on the smooth surface and a vertex whose surroundings did not move keeps its bits, which is what lets project files store levels sparsely. `catmull_clark_positions` re-evaluates a level's subdivision without rebuilding its connectivity
+- [x] Sparse multires levels in project files (S-01; format 0.2, `spec/project-format.md`): a level above 0 is written as an `SLVL` chunk holding only the vertices that differ from the subdivision of the level below, as runs, when that is smaller than the full level; otherwise as the `LEVL` chunk of format 0.1. Stored vertices come back bit for bit and the rest are recomputed on load. Format 0.1 files still open (`tests/data/project_minor1.cruth`), and an older build refuses a file with sparse levels by name instead of loading it wrong. `cruth-cli info` shows how many vertices each level stores
+- [x] Ambient occlusion on the GPU for bakes (K-03, first part): `GpuOcclusion` (`core/src/gpu_occlusion_metal.mm`, Apple with Clang only; a stub elsewhere) traces the AO rays with Metal ray tracing in a compute kernel compiled at run time, with the same sample directions as the CPU loop, so both paths give the same map. `BakeOptions::use_gpu` (off by default: the CPU is the headless reference), `cruth-cli bake --gpu`, `CruthBakeOptions.use_gpu` and `CruthBakeReport.ao_on_gpu`. The bake traces one band of texels on the GPU while the CPU fills the next, and any failure (no ray tracing, a command buffer error, the app going to the background) hands the unfinished texels back to the CPU. The app asks for the GPU and shows "Occlusion on GPU" or "Occlusion on CPU" under the bake report. Primary rays stay on the CPU
 
 ### Measured (CPU reference, 4-core Linux VM, Release)
 
@@ -84,6 +87,12 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 | Document unwrap with painted seams, Apple M5 Pro | 17.4k-quad base, 322 seam edges | 83–114 ms |
 | Document bake normal + height + AO (32 spp), 2048², Apple M5 Pro | 5.3k-quad base → 1.36M-quad finest level | 6.6 s |
 | Curvature + cavity on top of a normal bake, 1024², Apple M5 Pro | 1.5k-quad base → 1.57M-quad sphere | +0.1 s (1.07 s → 1.18 s, with file writes) |
+| Level-0 edit carried up a multires stack, Apple M5 Pro | 393k-vertex top level; 1.57M-vertex top level | 36 ms; 217 ms (31 ms and 182 ms when detail was carried in object space) |
+| Project file with one brush-sized edit at the top level, Apple M5 Pro | 1.57M-vertex top level | 25.2 MB → 0.19 MB; encode 13 ms → 185 ms (it now subdivides every level), decode about the same |
+| Project file with every top-level vertex moved, Apple M5 Pro | 1.57M-vertex top level | 25.2 MB → 19.0 MB (top level dense, lower levels sparse) |
+| Bake normal + AO (32 spp), CPU → GPU occlusion, Apple M5 Pro | 1.5k-quad sphere ← 1.57M-quad sphere, 2048² | 6.4 s → 1.1 s; peak memory 0.40 GB → 1.15 GB |
+| Bake normal + AO (32 spp), CPU → GPU occlusion, Apple M5 Pro | same, 4096² | 21.4 s → 1.6 s; peak memory 0.86 GB → 1.55 GB |
+| Voxel remesh, 512, Apple M5 Pro (18 cores), CPU, with file read and write | 24k-quad sphere → 1.24M quads | 0.9 s |
 | Acceptance chain, smoke | 197k-triangle head → 4.7k quads, 2 × 1K tiles | 7 s |
 | Acceptance chain, full | 3.1M-triangle head → 19.5k quads, 2 × 4K tiles | 77 s (quad remesh 48 s, bake 16 s) |
 
@@ -95,7 +104,7 @@ PRD target: 512³ in ≤ 1 s on M4 and ≤ 3 s on A14, through the Metal compute
 
 - Voxel remesh can leave a non-manifold edge where two sheets pinch along a single edge in a concave crease thinner than a voxel. Seen once, at resolution 40 on two overlapping cubes. Subdividing such a mesh reports `NonManifold`; remeshing at a different resolution clears it.
 - Remesh projection can leave 1–3 self-intersecting triangle pairs at sharp creases at very high resolution.
-- Multires detail is stored in object space, so detail does not rotate with large lower-level edits. Tangent-space detail is needed.
+- Multires detail follows the form under it by turning, not by stretching: scaling or inflating a lower level keeps the finer detail at its sculpted size. An edit below the top level holds about five position arrays of each finer level while it runs (about 100 MB at 1.57M vertices).
 - Background Tasks with Live Activities (R-03) are not wired yet.
 - Overlay occlusion is a CPU raycast per refresh, so its cost scales with the cage size.
 - Quad remesh leaves a few dozen folded quad pairs on sharp crease strokes narrower than one quad (47 at 20k on the test head; none on smooth forms). The aggressive-SAT flip repair is compiled out because it needs an external solver.
@@ -110,12 +119,15 @@ PRD target: 512³ in ≤ 1 s on M4 and ≤ 3 s on A14, through the Metal compute
 - An open seam inside a region splits it into two charts; the far side can come out as a thin strip chart along the seam, since charts do not yet cut along a seam inside themselves.
 - Curvature and cavity bakes are not smoothed, so they are noisy on irregular sculpts (voxel remesh, decimated meshes); open borders read as flat; a saddle crease can cancel to flat (mean curvature). The cavity radius and curvature scale are automatic: the C API and the app have no controls for them yet.
 - The baked preview's textures upload on the main thread during a draw, so a 4-tile 4096 bake may stutter once when Baked is first shown (not measured on the iPad). Three and four tiles and 4096 bakes have not been run in the simulator's UI tests, only two tiles at 1024.
+- GPU occlusion has only run on a Mac. The iOS simulator has no Metal ray tracing, so the UI tests exercise the CPU fallback, and the path on an iPad (speed, the 0.1 s command-buffer target, falling back when the app goes to the background mid-bake) is not verified. Building the ray-tracing structure for a 3M-triangle sculpt adds about 0.75 GB at its peak, so on iOS the backend asks how much memory is free first and stays on the CPU when the structure would not fit with 256 MB to spare; splitting it into several structures would lower the peak. The stroke-script `bake` command has no `gpu` option.
+- Voxel remesh has no Metal compute path (S-02 asks for one). The CPU path does 512 in 0.9 s on an M5 Pro; it has not been timed on an iPad, which decides whether the port is worth it.
+- Saving a project now subdivides every level to find the unsculpted vertices (185 ms at 1.57M vertices against 13 ms), on the background queue. Vertices a sparse level does not store are recomputed on load, so a file opened on another platform can differ from the saved sculpt in the last bit there.
 - The deflate encoder uses fixed Huffman codes only, so files are larger than zlib's level 6 output. They are valid and readable everywhere.
 
 ### Next, in dependency order
 
-1. A second hands-on test run. The first, of the finger-driven sculpt, guide and retopo tools, passed on the iPad. The sculpt extras, retopo finishing tools, UV and bake stage (with UDIM tiles and the curvature and cavity bakes) and project files have only been run in the simulator.
-2. Tangent-space multires detail and sparse on-disk levels, dyntopo (S-03), Metal compute paths for remesh and bake (K-03).
+1. A second hands-on test run. The first, of the finger-driven sculpt, guide and retopo tools, passed on the iPad. The sculpt extras, retopo finishing tools, UV and bake stage (with UDIM tiles and the curvature and cavity bakes) and project files have only been run in the simulator. Detail following a reshaped lower level, and occlusion on the iPad's GPU, have not been tried by hand at all.
+2. Dyntopo (S-03). A Metal compute path for voxel remesh (S-02) if the iPad timing calls for it; primary bake rays on the GPU (K-03) likewise.
 3. Retopology leftovers: live symmetry while drawing (Mirror X mirrors the finished cage, not each stroke as it is drawn), Pencil Pro barrel roll for loop count (I-02).
 
 ## Phase 1: MVP (TestFlight)

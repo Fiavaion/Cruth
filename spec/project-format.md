@@ -69,7 +69,8 @@ A truncated, damaged or hostile file gives an error and never crashes, hangs or 
 - the UDIM tile count is 1..4, every UV lies inside its tiles (u in [0, tiles], v in [0, 1], within 0.001), because Bake makes a texture per tile;
 - the base level must have at least one face;
 - an `SLVL` run table must fit in the bytes left before it is read; runs must have a count of at least 1, lie inside the level's vertex count and be ascending and non-overlapping; the stored positions (the sum of the run counts) must fit in the bytes left and be finite; an `SLVL` for level 0, or a level stored twice (as `LEVL` or `SLVL`), is refused;
-- the level vertex counts the subdivision will produce (V + F + E, then 2E + C edges and C faces per level) are checked against the stored levels before anything is subdivided, and the base must be manifold to have more than one level.
+- the level vertex counts the subdivision will produce (V + F + E, then 2E + C edges and C faces per level) are checked against the stored levels before anything is subdivided, and the base must be manifold to have more than one level;
+- the levels together must fit what a file of full levels could hold (12 bytes per vertex within the 2 GB file limit) and each level's corner count must fit 32 bits, because a sparse level's size in the file says nothing about the level's size in memory.
 
 ### Writing safely
 

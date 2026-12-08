@@ -13,13 +13,13 @@ The PRD's phase 0 is to prove the C++ core headless before the UI grows. This re
 | Area | What works today |
 | --- | --- |
 | Mesh kernel | Indexed polygon mesh; half-edge connectivity that rejects non-manifold input cleanly; BVH with refit for picking, closest-point and overlap queries |
-| Multires | Up to 8 Catmull-Clark levels; sculpt at any level, with edits propagated up and down; lockable level 0 (S-01) |
+| Multires | Up to 8 Catmull-Clark levels; sculpt at any level, with edits propagated up and down and finer detail carried in tangent space, so it turns with the form under it; lockable level 0; project files store the levels sparsely (S-01) |
 | Voxel remesh | Closed, even quad surface at 8–512 voxels; merges overlapping parts, closes small holes, dissolves buried surfaces; multithreaded (S-02) |
 | Decimation | Quadric edge collapse to a target triangle count, boundary-preserving and manifold-safe (S-04) |
 | Quad remesh | Field-aligned all-quad remeshing (QuadriFlow, Boost-free with a single-solve min-cost flow), then relax, untangle and project; guide strokes steer edge loops (R-02); optionally keeps the sculpt as reprojected multires detail on the new topology (R-01, R-03 input cap, R-04) |
 | Retopology | Surface-snapped contour loops (view-plane slices, auto-bridged), quad strips, bridge, quad pen, relax, delete; poles/triangles/n-gons readout; apply back to the sculpt keeping detail (T-01–T-06, core) |
 | UVs | Automatic unwrap: normal-cone charts inside seam groups, LSCM via conjugate gradient, rotation-optimised packing with padding, UDIM tiles, distortion readout; OBJ `vt` import and export (U-01, U-04, U-06 data) |
-| Baking | Normal (tangent and object space), height, vector displacement and AO from a high mesh onto a UV'd low mesh; cage ray casting, dilation padding, multithreaded; 8/16-bit PNG and half/float EXR (ZIP) writers with no dependencies (K-01, K-02) |
+| Baking | Normal (tangent and object space), height, vector displacement, AO, curvature and cavity from a high mesh onto a UV'd low mesh; cage ray casting, dilation padding, multithreaded, with the AO rays on the GPU (Metal ray tracing) where there is one and the same result on the CPU everywhere else (K-03); 8/16-bit PNG and half/float EXR (ZIP) writers with no dependencies (K-01, K-02) |
 | Game asset | One command: decimate the top multires level, unwrap, bake, and write OBJ plus maps |
 | Brushes | Standard, Clay, Inflate, Smooth (volume-preserving Taubin), Flatten, Pinch, Crease, Grab and Mask, with falloff curves, pressure curves, dab spacing, X/Y/Z mirror and radial symmetry (B-01, B-02, B-04, N-02, N-03) |
 | Undo | Exact per-stroke deltas plus whole-mesh steps for topology changes (L-04, linear for now) |

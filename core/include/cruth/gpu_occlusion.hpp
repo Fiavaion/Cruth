@@ -54,11 +54,15 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Test hooks: a smaller chunk size, and a simulated command-buffer failure
-// once `fail_after_chunks` chunks have completed (-1 = never).
+// Test hooks: a smaller chunk size, a simulated command-buffer failure once
+// `fail_after_chunks` chunks have completed (-1 = never), a smaller band of
+// texels per GPU hand-over in bake(), and a stand-in for the memory the
+// system says is free.
 struct GpuOcclusionTestHooks {
     std::size_t max_chunk_points = 0;  // 0 = the backend's own limit
     int fail_after_chunks = -1;
+    std::size_t band_texels = 0;         // 0 = bake()'s own band size
+    std::uint64_t available_memory = 0;  // 0 = ask the system (iOS; unlimited elsewhere)
 };
 void set_gpu_occlusion_test_hooks(const GpuOcclusionTestHooks& hooks);
 GpuOcclusionTestHooks gpu_occlusion_test_hooks();

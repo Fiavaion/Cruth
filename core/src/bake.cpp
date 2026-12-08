@@ -309,8 +309,9 @@ Result<std::vector<BakedMap>> bake(const Mesh& low, const UVSet& uv, const Mesh&
         AoBand on_gpu;  // the previous band, traced while this one is filled
 
         // Without the GPU the whole tile is one band, as the CPU reference always was.
-        const std::size_t band_rows =
-            gpu ? std::max<std::size_t>(1, kGpuBandTexels / std::size_t(res)) : std::size_t(res);
+        const std::size_t hooked_band = gpu_occlusion_test_hooks().band_texels;
+        const std::size_t band_texels = hooked_band > 0 ? hooked_band : kGpuBandTexels;
+        const std::size_t band_rows = gpu ? std::max<std::size_t>(1, band_texels / std::size_t(res)) : std::size_t(res);
         for (std::size_t band_begin = 0; band_begin < std::size_t(res); band_begin += band_rows) {
             const std::size_t band_end = std::min(std::size_t(res), band_begin + band_rows);
             const bool defer_ao = gpu != nullptr && want_ao;

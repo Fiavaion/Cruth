@@ -8,6 +8,10 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -88,8 +92,28 @@ constexpr int kSlots = 2;  // command buffers in flight
 
 Error metal_error(const char* what, NSError* error) {
     std::string message = std::string("GPU occlusion: ") + what;
-    if (error) message += std::string(": ") + error.localizedDescription.UTF8String;
+    const char* description = error ? error.localizedDescription.UTF8String : nullptr;
+    if (description) message += std::string(": ") + description;
     return Error{ErrorCode::Internal, message};
+}
+
+Error exception_error(NSException* exception) {
+    const char* reason = exception.reason.UTF8String;  // the reason may be nil
+    return Error{ErrorCode::Internal, std::string("GPU occlusion: ") + (reason ? reason : "exception")};
+}
+
+// What the build may still allocate. iOS ends an app that goes over its memory
+// limit instead of failing the allocation, so the build has to ask first.
+constexpr std::uint64_t kMemoryHeadroom = std::uint64_t(256) << 20;  // left for the bake's own images
+
+std::uint64_t available_memory() {
+    const std::uint64_t hooked = gpu_occlusion_test_hooks().available_memory;
+    if (hooked > 0) return hooked;
+#if TARGET_OS_IPHONE
+    return os_proc_available_memory();
+#else
+    return UINT64_MAX;
+#endif
 }
 
 }  // namespace
@@ -160,6 +184,11 @@ Result<std::unique_ptr<GpuOcclusion>> GpuOcclusion::create(const TriangleBVH& bv
             MTLPrimitiveAccelerationStructureDescriptor* descriptor = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
             descriptor.geometryDescriptors = @[ geometry ];
             const MTLAccelerationStructureSizes sizes = [impl->device accelerationStructureSizesWithDescriptor:descriptor];
+            const std::uint64_t needed = std::uint64_t(sizes.accelerationStructureSize) + sizes.buildScratchBufferSize;
+            const std::uint64_t available = available_memory();
+            if (needed > available || available - needed < kMemoryHeadroom) {
+                return Error{ErrorCode::OutOfMemory, "GPU occlusion: not enough free memory for this sculpt"};
+            }
             id<MTLAccelerationStructure> built = [impl->device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
             id<MTLBuffer> scratch = [impl->device newBufferWithLength:sizes.buildScratchBufferSize
                                                               options:MTLResourceStorageModePrivate];
@@ -186,7 +215,8 @@ Result<std::unique_ptr<GpuOcclusion>> GpuOcclusion::create(const TriangleBVH& bv
             vertices = nil;
             indices = nil;
             // Compaction typically halves the structure's memory.
-            const std::uint32_t size = *static_cast<const std::uint32_t*>(compacted_size.contents);            id<MTLAccelerationStructure> compact = size > 0 ? [impl->device newAccelerationStructureWithSize:size] : nil;
+            const std::uint32_t size = *static_cast<const std::uint32_t*>(compacted_size.contents);
+            id<MTLAccelerationStructure> compact = size > 0 ? [impl->device newAccelerationStructureWithSize:size] : nil;
             if (compact) {
                 id<MTLCommandBuffer> copy = [impl->queue commandBuffer];
                 id<MTLAccelerationStructureCommandEncoder> copier = [copy accelerationStructureCommandEncoder];
@@ -200,7 +230,7 @@ Result<std::unique_ptr<GpuOcclusion>> GpuOcclusion::create(const TriangleBVH& bv
             }
             return std::unique_ptr<GpuOcclusion>(new GpuOcclusion(std::move(impl)));
         } @catch (NSException* exception) {
-            return Error{ErrorCode::Internal, std::string("GPU occlusion: ") + exception.reason.UTF8String};
+            return exception_error(exception);
         }
     }
 }
@@ -288,7 +318,7 @@ Status GpuOcclusion::trace(std::span<const OcclusionPoint> points, int samples, 
             }
             return failure;
         } @catch (NSException* exception) {
-            return Error{ErrorCode::Internal, std::string("GPU occlusion: ") + exception.reason.UTF8String};
+            return exception_error(exception);
         }
     }
 }
