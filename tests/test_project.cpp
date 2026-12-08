@@ -570,6 +570,29 @@ TEST(project_sparse_levels_round_trip_bit_exact_and_small) {
     CHECK(encode_project({loaded.value().document, {}, {}}) == bytes);
 }
 
+TEST(project_levels_stay_sparse_after_an_edit_at_a_lower_level) {
+    // Detail at the top, then a reshape at level 0 on the far side: the finer
+    // levels follow in tangent space, and what was never displaced is still
+    // exactly the subdivision, so it is not stored.
+    Document doc(make_quad_sphere(2, 1.0f));
+    REQUIRE(doc.subdivide(3).is_ok());
+    stroke(doc, BrushType::Standard, {-0.1f, 0.99f, 0}, {0.1f, 0.99f, 0}, 0.15f);
+    REQUIRE(doc.set_level(0).is_ok());
+    stroke(doc, BrushType::Standard, {-0.2f, -0.99f, 0}, {0.2f, -0.99f, 0}, 0.6f);
+    const ProjectSnapshot saved{doc.capture(), {}, {}};
+    const auto stack = Document::folded_stack(saved.document);
+    const std::string bytes = encode_project(saved);
+
+    auto storage = project_level_storage(bytes);
+    REQUIRE(ok(storage) && storage.value().size() == 4);
+    const ProjectLevelStorage& top = storage.value()[3];
+    CHECK(top.sparse && top.stored > 0 && top.stored * 10 < top.vertices);
+
+    auto loaded = decode_project(bytes);
+    REQUIRE(ok(loaded));
+    CHECK(same_stack(*stack, *loaded.value().document.stack));
+}
+
 TEST(project_level_with_every_vertex_moved_is_written_dense) {
     Document doc(make_quad_sphere(2, 1.0f));
     REQUIRE(doc.subdivide(2).is_ok());
