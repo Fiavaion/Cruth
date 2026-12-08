@@ -37,7 +37,7 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 - [x] Finger sculpting: a finger on the model sculpts, a finger on the background still orbits; a mouse or trackpad sculpts the same way (I-01)
 - [x] "Draw with Finger" toggle in the Guides and Retopo panels
 - [x] Guide and cage overlays are occluded by the model, with a faint dashed pass for the hidden parts
-- [x] XCUITest smoke suite (45 tests) behind `./scripts/ipad.sh test`
+- [x] XCUITest smoke suite (48 tests) behind `./scripts/ipad.sh test`
 - [x] Project files, format v0 (L-04, `spec/project-format.md`): one `.cruth` file with every multires level bit-exactly, the current level, base lock, mask, seams and UVs (stale flag, unwrap stats), guide strokes and a retopology cage in progress (quad-pen taps, Mirror X). Chunked with per-chunk CRC-32; unknown chunks skipped, newer major versions refused; truncated, damaged and hostile files give an error (fuzzed in the unit tests, under ASan too); atomic write. `Document::capture()` shares the multires stack with the undo history (copy on write), so capture is cheap on the main thread. Level-8 quad-sphere stack (8 levels, 393k quads at the top, Release on an M-series Mac): capture 0.1-0.3 ms, write 4-6 ms, load 30 ms plus 19 ms to make the document, 6.3 MB. CLI `info`, `sculpt` in and out, `save-project`; a CLI chain step requires a load and save to reproduce the file byte for byte
 - [x] Cruth menu: Save Project… (written off the main thread, then the system exporter) and Open Project… (asks first, as New Sculpt does); Import also takes `.cruth`, and the exported type `org.cruth.project` lets Files open projects in Cruth
 - [x] Autosave and restore of the whole session (L-04): the project file in Application Support/Autosave, captured on the main thread (`cruth_project_capture`) and written off it (`cruth_project_save`), debounced (3 s quiet, 60 s cap, 30 s minimum), saved inside a background task on background, atomic replace. Restored at launch with a message: every level and the level you were on, mask, seams and UVs, guides, and a cage in progress, which reopens Retopo mode. A restore marker guards against crash loops and broken files are set aside, keeping the newest 3. "New Sculpt" is the reset command. An older build's PLY autosave still restores (current level only). Not kept: undo history, bake results
@@ -60,6 +60,8 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 - [x] Fixed: a two-finger undo tap during finger drawing no longer adds a tiny guide or contour (a path dropped by a second finger is discarded), and a finger sculpt stroke waits for 10 pt of travel before touching the mesh, so the first finger of the tap leaves no dab. Quad-pen dots behind the model were already drawn hollow and dashed (d18b933)
 - [x] App icon (drawn by `scripts/make-icon.swift`) and a launch background in the viewport's colour; the clay and background colours are written in linear for the sRGB drawable, so the viewport shows the dark slate and clay that were authored
 - [x] Import asks before replacing the sculpt, as New Sculpt and Open Project do; unwrap and project files allow at most 4 UDIM tiles (`kMaxUvTiles`)
+- [x] Curvature and cavity bakes (K-01), core to shell: `BakeMap::Curvature` is the sculpt's signed mean curvature at the ray hit (cotangent Laplace–Beltrami over mixed Voronoi areas, convex positive, in 1/units), exported as a 16-bit PNG, 0.5-biased, with its scale (the 99th percentile of |H| by default) in `CruthBakeReport.curvature_scale`; `BakeMap::Cavity` is 1 − clamp(−H·R, 0, 1) with R 0.5% of the sculpt's diagonal by default, as an 8-bit PNG. `cruth-cli bake --maps curvature,cavity`; optional Curvature and Cavity chips in the UV panel, off by default
+- [x] UDIM tiles in the shell's UV mode (U-04, K-02): a Tiles picker (1 to 4, remembered) for the next unwrap (the core never uses more tiles than there are charts, so no tile is empty, and the app says so when it used fewer); the layout picture shows every tile with its UDIM number (two side by side, three or four as a 2 × 2 grid); the baked preview samples the right tile from texture arrays capped at 2048 px a slice (about 107 MB for 4 tiles at 4096, against about 450 MB uncapped); Export writes a set of maps per tile. View Maps shows each baked map and tile as a picture with how to read it. Export Baked Asset and Export Game Asset stage their folder one level down, so a leftover copy no longer blocks the exporter
 
 ### Measured (CPU reference, 4-core Linux VM, Release)
 
@@ -81,6 +83,7 @@ The PRD defines four phases gated by measurable exit criteria rather than dates.
 | Document unwrap with painted seams, Apple M5 Pro | 4.8k-quad base (quad remesh of a sphere), 156 seam edges | 9 ms |
 | Document unwrap with painted seams, Apple M5 Pro | 17.4k-quad base, 322 seam edges | 83–114 ms |
 | Document bake normal + height + AO (32 spp), 2048², Apple M5 Pro | 5.3k-quad base → 1.36M-quad finest level | 6.6 s |
+| Curvature + cavity on top of a normal bake, 1024², Apple M5 Pro | 1.5k-quad base → 1.57M-quad sphere | +0.1 s (1.07 s → 1.18 s, with file writes) |
 | Acceptance chain, smoke | 197k-triangle head → 4.7k quads, 2 × 1K tiles | 7 s |
 | Acceptance chain, full | 3.1M-triangle head → 19.5k quads, 2 × 4K tiles | 77 s (quad remesh 48 s, bake 16 s) |
 
@@ -105,14 +108,15 @@ PRD target: 512³ in ≤ 1 s on M4 and ≤ 3 s on A14, through the Metal compute
 - Entering UV mode from a level above 0 records a "Level 0" undo step, which drops the redo history, and leaving after seam or unwrap edits records the level change back.
 - Seams and UVs are kept by project files and the autosave, but not by the OBJ, STL and PLY exports (the baked game-asset OBJ carries its UVs).
 - An open seam inside a region splits it into two charts; the far side can come out as a thin strip chart along the seam, since charts do not yet cut along a seam inside themselves.
+- Curvature and cavity bakes are not smoothed, so they are noisy on irregular sculpts (voxel remesh, decimated meshes); open borders read as flat; a saddle crease can cancel to flat (mean curvature). The cavity radius and curvature scale are automatic: the C API and the app have no controls for them yet.
+- The baked preview's textures upload on the main thread during a draw, so a 4-tile 4096 bake may stutter once when Baked is first shown (not measured on the iPad). Three and four tiles and 4096 bakes have not been run in the simulator's UI tests, only two tiles at 1024.
 - The deflate encoder uses fixed Huffman codes only, so files are larger than zlib's level 6 output. They are valid and readable everywhere.
 
 ### Next, in dependency order
 
-1. A second hands-on test run. The first, of the finger-driven sculpt, guide and retopo tools, passed on the iPad. The sculpt extras, retopo finishing tools, UV and bake stage and project files have only been run in the simulator.
-2. Curvature and cavity bakes; UDIM tiles in the shell's UV mode (it unwraps into one tile).
-3. Tangent-space multires detail and sparse on-disk levels, dyntopo (S-03), Metal compute paths for remesh and bake (K-03).
-4. Retopology leftovers: live symmetry while drawing (Mirror X mirrors the finished cage, not each stroke as it is drawn), Pencil Pro barrel roll for loop count (I-02).
+1. A second hands-on test run. The first, of the finger-driven sculpt, guide and retopo tools, passed on the iPad. The sculpt extras, retopo finishing tools, UV and bake stage (with UDIM tiles and the curvature and cavity bakes) and project files have only been run in the simulator.
+2. Tangent-space multires detail and sparse on-disk levels, dyntopo (S-03), Metal compute paths for remesh and bake (K-03).
+3. Retopology leftovers: live symmetry while drawing (Mirror X mirrors the finished cage, not each stroke as it is drawn), Pencil Pro barrel roll for loop count (I-02).
 
 ## Phase 1: MVP (TestFlight)
 

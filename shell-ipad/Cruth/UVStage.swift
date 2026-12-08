@@ -192,8 +192,14 @@ extension SculptSession {
         } then: {
             self.uvStepsSinceEntry += 1
             guard let stats = self.unwrapStats else { return }
-            self.flash(stats.tiles > 1 ? "Unwrapped into \(stats.charts) charts on \(stats.tiles) tiles"
-                                       : "Unwrapped into \(stats.charts) charts")
+            // The core never uses more tiles than there are charts.
+            if stats.tiles < tiles {
+                self.flash("Only \(stats.charts) \(stats.charts == 1 ? "chart" : "charts"), so \(stats.tiles) " +
+                           "\(stats.tiles == 1 ? "tile" : "tiles") used: paint seams for more charts")
+            } else {
+                self.flash(stats.tiles > 1 ? "Unwrapped into \(stats.charts) charts on \(stats.tiles) tiles"
+                                           : "Unwrapped into \(stats.charts) charts")
+            }
         }
     }
 

@@ -366,6 +366,11 @@ private extension Renderer {
         let size = Int(report.texture_size)
         let side = min(size, Renderer.maxPreviewSize)
         let tiles = max(Int(report.tiles), 1)
+        // A bake of other maps only (height, curvature, cavity) has nothing to preview or stage.
+        guard report.maps & UInt32(CRUTH_BAKE_MAP_NORMAL | CRUTH_BAKE_MAP_AO) != 0 else {
+            bakedMaps = (session.bakeSerial, tiles, nil, nil)
+            return
+        }
         var full = [UInt8](repeating: 0, count: size * size * 4)
         var scaled = [UInt8](repeating: 0, count: side == size ? 0 : side * side * 4)
         var grey = [UInt8]()
@@ -383,7 +388,12 @@ private extension Renderer {
                 let status = full.withUnsafeMutableBufferPointer {
                     cruth_bake_copy_rgba8(bake, UInt32(bit), Int32(tile), $0.baseAddress, $0.count)
                 }
-                guard status == CRUTH_OK else { return nil }
+                if status != CRUTH_OK {
+                    // The bake has no image for this tile (nothing covered it): a neutral slice,
+                    // a flat normal or open AO, so the other tiles still show.
+                    var neutral: [UInt8] = format == .r8Unorm ? [255, 255, 255, 255] : [128, 128, 255, 255]
+                    full.withUnsafeMutableBytes { memset_pattern4($0.baseAddress!, &neutral, $0.count) }
+                }
                 if side != size, !Self.scale(full, size, into: &scaled, side) { return nil }
                 let rgba = side == size ? full : scaled
                 let region = MTLRegionMake2D(0, 0, side, side)
