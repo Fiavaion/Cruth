@@ -202,6 +202,95 @@ TEST(multires_locked_base_stays_put) {
     CHECK(stack.level(0).positions == make_cube(2.0f).positions);
 }
 
+// A sphere stack with detail only the top level holds, around +z: the vertices
+// the top level added are pushed out, so the levels below stay smooth.
+static MultiresStack bumped_stack(int levels) {
+    MultiresStack stack(make_quad_sphere(2, 1.0f));
+    for (int i = 0; i < levels; ++i) (void)stack.add_level();
+    std::vector<Vec3> top = stack.level(stack.top()).positions;
+    for (std::size_t i = stack.level(stack.top() - 1).vertex_count(); i < top.size(); ++i) {
+        Vec3& p = top[i];
+        if (p.z > 0.8f) p += Vec3{0.05f, 0.02f, 0.1f} * (p.z - 0.8f) * 5.0f;  // leans, so a turn shows
+    }
+    stack.set_positions(stack.top(), top);
+    return stack;
+}
+
+TEST(multires_detail_turns_with_a_rotation_of_a_lower_level) {
+    MultiresStack stack = bumped_stack(3);
+    const std::vector<Vec3> before = stack.level(3).positions;
+
+    // Turn and shift the base: every level must turn and shift with it, detail included.
+    const auto turned = [](Vec3 p) { return Vec3{p.x * 0.6f - p.z * 0.8f, p.y, p.x * 0.8f + p.z * 0.6f} + Vec3{1, 2, 3}; };
+    std::vector<Vec3> base = stack.level(0).positions;
+    for (auto& p : base) p = turned(p);
+    stack.set_positions(0, base);
+
+    float worst = 0;
+    for (std::size_t i = 0; i < before.size(); ++i) worst = std::max(worst, distance(stack.level(3).positions[i], turned(before[i])));
+    CHECK(worst < 2e-5f);  // carried in object space the bump would be off by about 0.1
+}
+
+TEST(multires_detail_keeps_its_height_over_a_reshaped_lower_level) {
+    MultiresStack stack = bumped_stack(2);
+    const auto offsets = [&] {  // each top vertex's offset along the normal of the smooth surface under it
+        auto smooth = subdivide_catmull_clark(stack.level(1));
+        if (!smooth.is_ok()) return std::vector<float>{};
+        const std::vector<Vec3> normals = smooth.value().vertex_normals();
+        std::vector<float> h(normals.size());
+        for (std::size_t i = 0; i < h.size(); ++i) h[i] = dot(stack.level(2).positions[i] - smooth.value().positions[i], normals[i]);
+        return h;
+    };
+    const std::vector<float> before = offsets();
+
+    // Bend the top of the sphere over, at level 0: not a rigid move.
+    std::vector<Vec3> base = stack.level(0).positions;
+    for (auto& p : base) {
+        if (p.z > 0) p = Vec3{p.x + 0.8f * p.z, p.y, p.z * 0.7f};
+    }
+    stack.set_positions(0, base);
+
+    const std::vector<float> after = offsets();
+    REQUIRE(!before.empty() && after.size() == before.size());
+    float worst = 0, tallest = 0;
+    for (std::size_t i = 0; i < before.size(); ++i) {
+        worst = std::max(worst, std::abs(after[i] - before[i]));
+        tallest = std::max(tallest, std::abs(before[i]));
+    }
+    CHECK(tallest > 0.05f);
+    CHECK(worst < 1e-5f);
+}
+
+TEST(multires_untouched_vertices_stay_exact_through_lower_level_edits) {
+    MultiresStack stack = bumped_stack(3);
+    const std::vector<Vec3> top_before = stack.level(3).positions;
+
+    // Pull one base vertex on the far side from the bump.
+    std::vector<Vec3> base = stack.level(0).positions;
+    std::size_t far = 0;
+    for (std::size_t i = 0; i < base.size(); ++i) {
+        if (base[i].z < base[far].z) far = i;
+    }
+    base[far] = base[far] * 1.3f;
+    stack.set_positions(0, base);
+
+    // Levels without detail are still exactly the subdivision of the level below.
+    for (int k = 1; k <= 2; ++k) {
+        auto smooth = subdivide_catmull_clark(stack.level(k - 1));
+        REQUIRE(smooth.is_ok());
+        CHECK(stack.level(k).positions == smooth.value().positions);
+    }
+    // The bump is far from the edit: it keeps its bits. Near the edit the level moved.
+    std::size_t kept = 0, moved = 0;
+    for (std::size_t i = 0; i < top_before.size(); ++i) {
+        const bool same = stack.level(3).positions[i] == top_before[i];
+        if (top_before[i].z > 0.8f) CHECK(same);
+        (same ? kept : moved) += 1;
+    }
+    CHECK(kept > top_before.size() / 4);
+    CHECK(moved > 0u);
+}
+
 TEST(document_levels_strokes_and_undo) {
     Document doc(make_quad_sphere(2, 1.0f));
     REQUIRE(doc.subdivide(2).is_ok());

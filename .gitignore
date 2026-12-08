@@ -35,3 +35,6 @@ __pycache__/
 *.py[cod]
 .venv/
 .claude/settings.local.json
+
+# Throwaway output (timing programs, logs, staging copies)
+.scratch/

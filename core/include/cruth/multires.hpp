@@ -2,13 +2,19 @@
 //
 // Level k+1 is the Catmull-Clark subdivision of level k's topology, and each
 // level stores its own positions. Editing a level propagates:
-// - up, by subdividing the edit's displacement (Catmull-Clark is linear, so
-//   finer detail rides along unchanged);
+// - up, in tangent space: each finer level keeps its offset from the smooth
+//   surface of the level below, in that surface's own frame (normal, and a
+//   tangent towards a fixed neighbour), so detail turns and travels with the
+//   form under it. The frame is orthonormal: detail does not scale. A vertex
+//   that was never displaced stays exactly on the smooth surface, and a
+//   vertex whose surroundings did not move keeps its bits;
 // - down, by restricting the displacement to the coarse level's vertices
 //   (they keep their indices through subdivision), unless level 0 is locked.
 //
-// Detail is carried in object space for now; tangent-space detail, sparse
-// on-disk levels and OpenSubdiv evaluation replace this behind the same API.
+// An edit below the top costs two subdivision evaluations and two normal
+// passes per finer level, with about five position arrays of the finer level
+// held while it runs. OpenSubdiv evaluation replaces the subdivision behind
+// the same API.
 // SPDX-License-Identifier: MIT
 #pragma once
 
