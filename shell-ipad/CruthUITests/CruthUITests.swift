@@ -922,6 +922,57 @@ final class CruthUITests: XCTestCase {
         waitFor(level, "label == 'L2/2'", timeout: 30, "leaving UV mode did not return to level 2")
     }
 
+    func testUVBakeOfCurvatureAndCavityShowsEveryMapAsAPicture() {
+        addDetailLevelsAndRidges()
+        selectMode("UV")
+        waitFor(app.staticTexts["levelLabel"], "label == 'L0/2'", timeout: 30, "UV mode did not show level 0")
+        XCTAssertGreaterThan(unwrapInUV(), 0)
+        for map in ["curvature", "cavity"] {
+            let chip = app.buttons["bakeMap.\(map)"]
+            XCTAssertEqual(chip.value as? String, "Off", "\(map) should be off until asked for")
+            chip.tap()
+            waitFor(chip, "value == 'On'", timeout: 5, "\(map) did not turn on")
+        }
+        _ = bakeInUV(size: 1024)
+
+        app.buttons["viewBakedMapsButton"].tap()
+        let picker = app.segmentedControls["bakedMapPicker"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 10), "the maps viewer did not open")
+        XCTAssertEqual(picker.buttons.count, 5, "the viewer should offer every baked map")
+        let picture = app.images["bakedMapImage"]
+        XCTAssertTrue(picture.waitForExistence(timeout: 10), "the viewer shows no picture")
+        // Mean red, green and blue of the picture's middle, 0...1.
+        func mean(_ map: String) -> (r: Double, g: Double, b: Double) {
+            picker.buttons[map].tap()
+            waitFor(picture, "label BEGINSWITH %@", map, timeout: 5, "the viewer did not switch to \(map)")
+            let p = pixels(of: picture, CGRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8))
+            var sum = [0.0, 0.0, 0.0]
+            for i in stride(from: 0, to: p.count, by: 4) { for c in 0..<3 { sum[c] += Double(p[i + c]) } }
+            let n = Double(p.count / 4) * 255
+            return (sum[0] / n, sum[1] / n, sum[2] / n)
+        }
+        let normal = mean("Normal"), curvature = mean("Curvature"), cavity = mean("Cavity")
+        // A tangent normal map is mostly (0.5, 0.5, 1).
+        XCTAssertGreaterThan(normal.b - normal.r, 0.25, "the normal map is not blue: \(normal)")
+        // Curvature is grey around the middle (flat is 0.5, a unit sphere a little above).
+        XCTAssertLessThan(abs(curvature.r - curvature.b), 0.02, "the curvature map is not grey: \(curvature)")
+        XCTAssertGreaterThan(curvature.g, 0.4, "the curvature map is too dark: \(curvature)")
+        XCTAssertLessThan(curvature.g, 0.75, "the curvature map is too light: \(curvature)")
+        // Cavity is white away from creases.
+        XCTAssertGreaterThan(cavity.g, curvature.g + 0.15, "cavity \(cavity) is not lighter than curvature \(curvature)")
+        XCTAssertTrue(app.staticTexts["bakedMapCaption"].label.hasPrefix("Cavity"), "the caption did not follow the map")
+        app.buttons["bakedMapsDone"].tap()
+        waitFor(picker, "exists == false", timeout: 10, "the maps viewer did not close")
+
+        // The mesh and five maps.
+        app.buttons["exportBakedAssetButton"].tap()
+        waitFor(app.staticTexts["statusMessage"], "label == 'Wrote 6 files'", timeout: 60,
+                "the export did not write all five maps (message: \(statusMessage()))")
+        let cancel = app.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 15), "the exporter did not open")
+        cancel.tap()
+    }
+
     func testUVBakeOfOneLevelExplainsThereIsNoDetailToCapture() {
         _ = openUV()
         XCTAssertGreaterThan(unwrapInUV(), 0)

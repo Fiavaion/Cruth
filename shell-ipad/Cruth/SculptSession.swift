@@ -318,6 +318,9 @@ final class SculptSession: ObservableObject {
     @Published var bakeNormal = true
     @Published var bakeHeight = true
     @Published var bakeAO = true
+    /// Optional extras for texturing (edge wear, crease dirt); off until asked for.
+    @Published var bakeCurvature = false
+    @Published var bakeCavity = false
     @Published var bakeSize = 2048
     /// UDIM tiles the next unwrap packs into (1...4), remembered between launches.
     @Published var uvTiles = 1 {
@@ -860,8 +863,13 @@ final class SculptSession: ObservableObject {
     /// height maps from the sculpt into a new folder, off the main thread.
     func exportGameAsset(textureSize: Int32, completion: @escaping (URL) -> Void) {
         guard let document, !isBusy else { return }
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Cruth Asset \(textureSize)px")
-        try? FileManager.default.removeItem(at: folder)
+        // As exportBakedAsset: the exporter stages its copy at tmp/<folder name> and refuses
+        // when one is already there, so the source sits one level down and the old copy goes first.
+        let name = "Cruth Asset \(textureSize)px"
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("Game Asset Export")
+        let folder = staging.appendingPathComponent(name)
+        try? FileManager.default.removeItem(at: staging)
+        try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent(name))
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {

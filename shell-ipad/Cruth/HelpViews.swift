@@ -64,6 +64,8 @@ struct GesturesView: View {
                          "level has nothing to capture: use Quad Remesh or Retopo with Keep Sculpt Detail first. " +
                          "Baked shows the maps on the low-poly, Plain shows it without them, and Export saves the " +
                          "mesh and maps.")
+                    Text("Curvature and Cavity are optional extra maps for texturing: curvature for edge wear, cavity " +
+                         "for dirt in creases. After a bake, View Maps shows each map as a picture.")
                 }
                 Section("View") {
                     Text("The View menu frames the model, turns to Front, Back, Left, Right, Top or Bottom, and " +

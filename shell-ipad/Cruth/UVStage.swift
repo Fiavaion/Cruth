@@ -12,6 +12,23 @@ enum UVSurface: String, CaseIterable, Identifiable {
     var title: String { rawValue.capitalized }
 }
 
+/// A map the UV panel can bake and show as a picture.
+enum BakeMapKind: String, CaseIterable, Identifiable {
+    case normal, height, ao, curvature, cavity
+    var id: String { rawValue }
+    var title: String { self == .ao ? "AO" : rawValue.capitalized }
+    /// Its CRUTH_BAKE_MAP_* bit.
+    var bit: UInt32 {
+        switch self {
+        case .normal: return UInt32(CRUTH_BAKE_MAP_NORMAL)
+        case .height: return UInt32(CRUTH_BAKE_MAP_HEIGHT)
+        case .ao: return UInt32(CRUTH_BAKE_MAP_AO)
+        case .curvature: return UInt32(CRUTH_BAKE_MAP_CURVATURE)
+        case .cavity: return UInt32(CRUTH_BAKE_MAP_CAVITY)
+        }
+    }
+}
+
 /// Which UVs the document holds. The uv revision also moves on seam edits,
 /// level changes and undo, none of which change the UVs themselves, so the
 /// layout picture, the renderer's corner buffer and the bake follow this instead
@@ -183,8 +200,9 @@ extension SculptSession {
     // MARK: Bake
 
     var bakeMapBits: UInt32 {
-        (bakeNormal ? UInt32(CRUTH_BAKE_MAP_NORMAL) : 0) | (bakeHeight ? UInt32(CRUTH_BAKE_MAP_HEIGHT) : 0)
-            | (bakeAO ? UInt32(CRUTH_BAKE_MAP_AO) : 0)
+        (bakeNormal ? BakeMapKind.normal.bit : 0) | (bakeHeight ? BakeMapKind.height.bit : 0)
+            | (bakeAO ? BakeMapKind.ao.bit : 0) | (bakeCurvature ? BakeMapKind.curvature.bit : 0)
+            | (bakeCavity ? BakeMapKind.cavity.bit : 0)
     }
 
     /// Bakes the most detailed level onto level 0. The old bake goes first, so
@@ -216,6 +234,43 @@ extension SculptSession {
                               "stale \(report.uv_stale)")
             self.flash(report.self_bake ? "Baked, but there was no detail to capture" : "Baked \(report.texture_size) px maps")
         }
+    }
+
+    /// The maps the current bake holds, in the panel's order.
+    var bakedMapKinds: [BakeMapKind] {
+        guard let maps = bakeReport?.maps else { return [] }
+        return BakeMapKind.allCases.filter { maps & $0.bit != 0 }
+    }
+
+    /// One baked map and tile as a picture for the maps viewer, at most 2048 px a
+    /// side. Main thread, never while a command runs: a bake is read from one thread
+    /// at a time. The bytes are shown as stored, so a normal map has its usual colours.
+    func bakedMapImage(_ kind: BakeMapKind, tile: Int) -> CGImage? {
+        guard let bake, !isBusy, let baked = bakeReport, baked.maps & kind.bit != 0,
+              tile >= 0, tile < Int(baked.tiles) else { return nil }
+        let size = Int(baked.texture_size)
+        var bytes = [UInt8](repeating: 0, count: size * size * 4)
+        let status = bytes.withUnsafeMutableBufferPointer {
+            cruth_bake_copy_rgba8(bake, kind.bit, Int32(tile), $0.baseAddress, $0.count)
+        }
+        guard status == CRUTH_OK else {
+            report(status, "Show the \(kind.title) map")
+            return nil
+        }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let full = CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: size * 4,
+                                 space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                 provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        else { return nil }
+        let side = min(size, 2048)
+        guard side < size else { return full }
+        // A 4096 map is 64 MB as a picture: keep a quarter of that on screen.
+        guard let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return full }
+        context.interpolationQuality = .high
+        context.draw(full, in: CGRect(x: 0, y: 0, width: side, height: side))
+        return context.makeImage() ?? full
     }
 
     /// Frees the bake (main thread, never while a command runs).
@@ -407,6 +462,9 @@ extension SculptSession {
                         CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.95),
                 ])
                 let line = CTLineCreateWithAttributedString(text)
+                // Image bounds are measured from the context's text position, which the
+                // previous label's draw moved on: measure every label from the origin.
+                context.textPosition = .zero
                 let bounds = CTLineGetImageBounds(line, context)
                 let o = origin(tile)
                 let pad = cell * label * 0.25
