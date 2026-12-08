@@ -82,7 +82,10 @@ struct UVPanel: View {
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("unwrapButton")
                     if let stats = session.unwrapStats {
-                        Text("\(stats.charts) charts\n\(Int((stats.utilisation * 100).rounded()))% of tile\n" +
+                        // Utilisation is the per-tile average, so it reads the same for any tile count.
+                        let used = Int((stats.utilisation * 100).rounded())
+                        Text((stats.tiles > 1 ? "\(stats.charts) charts · \(stats.tiles) tiles\n\(used)% per tile\n"
+                                              : "\(stats.charts) charts\n\(used)% of tile\n") +
                              String(format: "stretch %.2f", stats.max_stretch))
                             .font(.footnote)
                             .monospacedDigit()
@@ -94,6 +97,7 @@ struct UVPanel: View {
                     }
                 }
             }
+            tilesPicker
             if session.uvStale {
                 Label("Seams changed. Unwrap again.", systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
@@ -104,14 +108,35 @@ struct UVPanel: View {
         }
     }
 
+    /// UDIM tiles for the next unwrap (PRD U-04).
+    private var tilesPicker: some View {
+        HStack(spacing: 8) {
+            Text("Tiles")
+            Picker("Tiles", selection: $session.uvTiles) {
+                ForEach(1...4, id: \.self) { tiles in
+                    Text(verbatim: String(tiles))
+                        .tag(tiles)
+                        .accessibilityIdentifier("uvTiles.\(tiles)")
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("UDIM tiles")
+            .accessibilityHint("Takes effect at the next unwrap")
+            .accessibilityIdentifier("uvTilesPicker")
+        }
+    }
+
     /// The layout, small; a tap opens it large.
     private var layoutThumbnail: some View {
         Button { showLayout = true } label: {
             ZStack(alignment: .bottomTrailing) {
                 if let layout = session.uvLayout {
+                    // Two tiles make a wide picture: it sits at the top of the square, by the stats.
                     Image(decorative: layout.thumbnail, scale: 1)
                         .resizable()
                         .interpolation(.high)
+                        .aspectRatio(layout.aspect, contentMode: .fit)
+                        .frame(maxHeight: .infinity, alignment: .top)
                 } else {
                     Color.black.opacity(0.35)
                         .overlay {
@@ -134,6 +159,8 @@ struct UVPanel: View {
         .buttonStyle(.plain)
         .disabled(session.uvLayout == nil)
         .accessibilityLabel("UV layout")
+        .accessibilityValue(session.uvLayout.map { $0.identity.tiles == 1 ? "1 tile" : "\($0.identity.tiles) tiles" }
+                            ?? "")
         .accessibilityHint("Opens the layout large")
         .accessibilityIdentifier("uvLayoutButton")
     }
@@ -229,7 +256,8 @@ struct UVPanel: View {
     private func bakeReport(_ report: CruthBakeReport) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             let missed = report.texels > 0 ? Double(report.misses) / Double(report.texels) : 0
-            Text("Baked \(String(report.texture_size)) px · \(missed, format: .percent.precision(.fractionLength(1))) of rays missed")
+            let tiles = report.tiles > 1 ? " · \(report.tiles) tiles" : ""
+            Text("Baked \(String(report.texture_size)) px\(tiles) · \(missed, format: .percent.precision(.fractionLength(1))) of rays missed")
                 .font(.footnote)
                 .monospacedDigit()
                 .accessibilityIdentifier("bakeReport")
@@ -261,15 +289,19 @@ struct UVLayoutSheet: View {
         NavigationStack {
             VStack(spacing: 12) {
                 if let layout = session.uvLayout {
+                    let tiles = layout.identity.tiles
                     Image(decorative: layout.image, scale: 1)
                         .resizable()
                         .interpolation(.high)
-                        .aspectRatio(1, contentMode: .fit)
+                        .aspectRatio(layout.aspect, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .accessibilityLabel("UV layout of \(layout.identity.charts) charts")
+                        .accessibilityLabel("UV layout of \(layout.identity.charts) charts" +
+                                            (tiles > 1 ? " on \(tiles) tiles" : ""))
                         .accessibilityIdentifier("uvLayoutLarge")
                     Text("\(layout.identity.charts) charts · \(layout.segments.formatted()) edges. " +
-                         "Bold yellow lines are chart borders; the square is the texture tile.")
+                         (tiles > 1 ? "Bold yellow lines are chart borders; each square is a texture tile, " +
+                                      "numbered as UDIM names it."
+                                    : "Bold yellow lines are chart borders; the square is the texture tile."))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {

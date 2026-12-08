@@ -1,3 +1,4 @@
+import Accelerate
 import MetalKit
 import simd
 
@@ -61,11 +62,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var cornerBuffer: MTLBuffer?
     private var cornerCount = 0
     private var cornerKey: CornerKey?
-    private var bakedMaps: (serial: Int, normal: MTLTexture?, ao: MTLTexture?)?
+    private var bakedMaps: (serial: Int, tiles: Int, normal: MTLTexture?, ao: MTLTexture?)?
     fileprivate struct BakedFlags {
         var hasNormal: UInt32
         var hasAO: UInt32
+        var tiles: UInt32
     }
+    /// Preview slices are at most this size: 4 tiles of 4096 px at full size would
+    /// take about 450 MB of GPU memory next to the sculpt. Export stays full size.
+    private static let maxPreviewSize = 2048
 
     init?(view: MTKView, session: SculptSession) {
         guard let device = view.device,
@@ -122,12 +127,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         sampler.lodMaxClamp = 2
         sampler.sAddressMode = .clampToEdge
         sampler.tAddressMode = .clampToEdge
+        // A one-slice array, so it binds where a map array is expected.
         let white = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1,
                                                              mipmapped: false)
+        white.textureType = .type2DArray
+        white.arrayLength = 1
         guard let mapSampler = device.makeSamplerState(descriptor: sampler),
               let whiteTexture = device.makeTexture(descriptor: white) else { return nil }
         let texel: [UInt8] = [255, 255, 255, 255]
-        whiteTexture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: texel, bytesPerRow: 4)
+        whiteTexture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: 0, withBytes: texel,
+                             bytesPerRow: 4, bytesPerImage: 4)
         self.checkerPipeline = checkerPipeline
         self.bakedPipeline = bakedPipeline
         self.mapSampler = mapSampler
@@ -307,13 +316,14 @@ private extension Renderer {
         guard surface != .plain, syncCorners(document), let corners = cornerBuffer else { return nil }
         if surface == .checker {
             return SurfaceDraw(pipeline: checkerPipeline, corners: corners, count: cornerCount, normal: whiteTexture,
-                               ao: whiteTexture, flags: BakedFlags(hasNormal: 0, hasAO: 0))
+                               ao: whiteTexture, flags: BakedFlags(hasNormal: 0, hasAO: 0, tiles: 1))
         }
         syncBakedMaps()
         guard let maps = bakedMaps, maps.normal != nil || maps.ao != nil else { return nil }
         return SurfaceDraw(pipeline: bakedPipeline, corners: corners, count: cornerCount,
                            normal: maps.normal ?? whiteTexture, ao: maps.ao ?? whiteTexture,
-                           flags: BakedFlags(hasNormal: maps.normal != nil ? 1 : 0, hasAO: maps.ao != nil ? 1 : 0))
+                           flags: BakedFlags(hasNormal: maps.normal != nil ? 1 : 0, hasAO: maps.ao != nil ? 1 : 0,
+                                             tiles: UInt32(maps.tiles)))
     }
 
     /// Level 0's UV corners (CRUTH_UV_CORNER_FLOATS each), re-copied when the
@@ -338,10 +348,15 @@ private extension Renderer {
         return true
     }
 
-    /// Uploads the session's bake (tile 0) as linear RGBA8 textures, once per
-    /// bake: the normal map holds vectors, not colours, so no sRGB decode. Rows
-    /// arrive top-down with v = 1 at the top, Metal's texture origin, so the
-    /// shader samples at (u, 1 - v).
+    /// Uploads the session's bake once per bake, one array slice per UDIM tile:
+    /// the normal map as linear RGBA8 (it holds vectors, not colours, so no sRGB
+    /// decode), AO as R8. Slices above maxPreviewSize are scaled down first.
+    /// Rows arrive top-down with v = 1 at the top, Metal's texture origin, so the
+    /// shader samples tile floor(u) at (u - tile, 1 - v).
+    ///
+    /// Worst case (4 tiles baked at 4096, both maps): 2048 px slices with mips,
+    /// 4 x 21.3 MB normal + 4 x 5.3 MB AO = about 107 MB of GPU memory, plus a
+    /// 64 MB full-size staging buffer that is freed once the upload is done.
     func syncBakedMaps() {
         guard let bake = session.bake, let report = session.bakeReport else {
             bakedMaps = nil
@@ -349,29 +364,76 @@ private extension Renderer {
         }
         guard bakedMaps?.serial != session.bakeSerial else { return }
         let size = Int(report.texture_size)
+        let side = min(size, Renderer.maxPreviewSize)
+        let tiles = max(Int(report.tiles), 1)
+        var full = [UInt8](repeating: 0, count: size * size * 4)
+        var scaled = [UInt8](repeating: 0, count: side == size ? 0 : side * side * 4)
+        var grey = [UInt8]()
         let commands = queue.makeCommandBuffer()
         let blit = commands?.makeBlitCommandEncoder()
-        func upload(_ bit: Int) -> MTLTexture? {
+        func upload(_ bit: Int, _ format: MTLPixelFormat) -> MTLTexture? {
             guard report.maps & UInt32(bit) != 0 else { return nil }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: size,
-                                                                      height: size, mipmapped: true)
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: side,
+                                                                      height: side, mipmapped: true)
+            descriptor.textureType = .type2DArray
+            descriptor.arrayLength = tiles
             descriptor.usage = .shaderRead
             guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-            var bytes = [UInt8](repeating: 0, count: size * size * 4)
-            let status = bytes.withUnsafeMutableBufferPointer {
-                cruth_bake_copy_rgba8(bake, UInt32(bit), 0, $0.baseAddress, $0.count)
+            for tile in 0..<tiles {
+                let status = full.withUnsafeMutableBufferPointer {
+                    cruth_bake_copy_rgba8(bake, UInt32(bit), Int32(tile), $0.baseAddress, $0.count)
+                }
+                guard status == CRUTH_OK else { return nil }
+                if side != size, !Self.scale(full, size, into: &scaled, side) { return nil }
+                let rgba = side == size ? full : scaled
+                let region = MTLRegionMake2D(0, 0, side, side)
+                if format == .r8Unorm {
+                    if grey.count != side * side { grey = [UInt8](repeating: 0, count: side * side) }
+                    guard Self.redChannel(rgba, side, into: &grey) else { return nil }
+                    texture.replace(region: region, mipmapLevel: 0, slice: tile, withBytes: grey, bytesPerRow: side,
+                                    bytesPerImage: side * side)
+                } else {
+                    texture.replace(region: region, mipmapLevel: 0, slice: tile, withBytes: rgba,
+                                    bytesPerRow: side * 4, bytesPerImage: side * side * 4)
+                }
             }
-            guard status == CRUTH_OK else { return nil }
-            texture.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0, withBytes: bytes,
-                            bytesPerRow: size * 4)
             blit?.generateMipmaps(for: texture)
             return texture
         }
-        let normal = upload(Int(CRUTH_BAKE_MAP_NORMAL))
-        let ao = upload(Int(CRUTH_BAKE_MAP_AO))
+        let normal = upload(Int(CRUTH_BAKE_MAP_NORMAL), .rgba8Unorm)
+        let ao = upload(Int(CRUTH_BAKE_MAP_AO), .r8Unorm)
         blit?.endEncoding()
         commands?.commit()
-        bakedMaps = (session.bakeSerial, normal, ao)
+        bakedMaps = (session.bakeSerial, tiles, normal, ao)
+    }
+
+    /// Resamples a square RGBA8 image (vImage, so a 4096 px tile takes milliseconds).
+    static func scale(_ source: [UInt8], _ size: Int, into target: inout [UInt8], _ side: Int) -> Bool {
+        source.withUnsafeBytes { from in
+            target.withUnsafeMutableBytes { to in
+                // vImage only reads the source.
+                var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: from.baseAddress),
+                                        height: vImagePixelCount(size),
+                                        width: vImagePixelCount(size), rowBytes: size * 4)
+                var dst = vImage_Buffer(data: to.baseAddress, height: vImagePixelCount(side),
+                                        width: vImagePixelCount(side), rowBytes: side * 4)
+                return vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+            }
+        }
+    }
+
+    /// The first channel of a square RGBA8 image (AO is grey, so red is the value).
+    static func redChannel(_ source: [UInt8], _ side: Int, into target: inout [UInt8]) -> Bool {
+        source.withUnsafeBytes { from in
+            target.withUnsafeMutableBytes { to in
+                var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: from.baseAddress),
+                                        height: vImagePixelCount(side),
+                                        width: vImagePixelCount(side), rowBytes: side * 4)
+                var dst = vImage_Buffer(data: to.baseAddress, height: vImagePixelCount(side),
+                                        width: vImagePixelCount(side), rowBytes: side)
+                return vImageExtractChannel_ARGB8888(&src, &dst, 0, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+            }
+        }
     }
 }
 

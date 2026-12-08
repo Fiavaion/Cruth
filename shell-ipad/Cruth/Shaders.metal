@@ -158,6 +158,7 @@ fragment float4 checker_fragment(CornerOut in [[stage_in]], bool frontFacing [[f
 struct BakedFlags {
     uint hasNormal;
     uint hasAO;
+    uint tiles;
 };
 
 // Baked preview: the low-poly with its tangent-space normal map (OpenGL +Y,
@@ -165,22 +166,27 @@ struct BakedFlags {
 // frame is built per pixel from the interpolated, unnormalised normal and
 // tangent: bitangent = sign * cross(normal, tangent).
 fragment float4 baked_fragment(CornerOut in [[stage_in]], bool frontFacing [[front_facing]],
-                               texture2d<float> normalMap [[texture(0)]],
-                               texture2d<float> aoMap [[texture(1)]],
+                               texture2d_array<float> normalMap [[texture(0)]],
+                               texture2d_array<float> aoMap [[texture(1)]],
                                sampler maps [[sampler(0)]],
                                constant BakedFlags& flags [[buffer(0)]]) {
-    // One tile; texture rows run top-down with v = 1 at the top.
-    float2 st = float2(in.uv.x, 1.0 - in.uv.y);
+    // UDIM tile t holds u in [t, t + 1), one array slice each. A chart never
+    // spans tiles, so the slice is steady across a triangle and u - tile keeps
+    // the derivatives smooth for mip selection. Texture rows run top-down with
+    // v = 1 at the top.
+    float tile = clamp(floor(in.uv.x), 0.0, float(max(flags.tiles, 1u) - 1));
+    float2 st = float2(in.uv.x - tile, 1.0 - in.uv.y);
+    uint slice = uint(tile);
     float3 vn = in.viewNormal;
     float3 n = normalize(vn);
     if (flags.hasNormal != 0) {
         float3 vt = in.viewTangent;
         float3 vb = (in.tangentSign < 0.0 ? -1.0 : 1.0) * cross(vn, vt);
-        float3 t = normalMap.sample(maps, st).rgb * 2.0 - 1.0;
+        float3 t = normalMap.sample(maps, st, slice).rgb * 2.0 - 1.0;
         n = normalize(t.x * vt + t.y * vb + t.z * vn);
     }
     if (!frontFacing) n = -n;
     float3 color = clay(n);
-    if (flags.hasAO != 0) color *= aoMap.sample(maps, st).r;
+    if (flags.hasAO != 0) color *= aoMap.sample(maps, st, slice).r;
     return float4(color, 1.0);
 }

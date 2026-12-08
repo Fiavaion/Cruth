@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import CoreGraphics
+import CoreText
 import Foundation
 import simd
 
@@ -19,17 +20,27 @@ struct UVIdentity: Equatable {
     var generation: Int
     var corners: Int
     var charts: UInt64
+    var tiles: Int
     var utilisation: Float
     var stretch: Float
     var density: Float
 }
 
 /// The UV layout view's pictures, drawn off the main thread once per set of UVs.
+/// UDIM tiles sit in a grid, 1001 at the top left: one tile alone, two side by
+/// side, three or four as two rows of two.
 struct UVLayout {
     let identity: UVIdentity
     let thumbnail: CGImage
     let image: CGImage
     let segments: Int
+
+    static func grid(tiles: Int) -> (columns: Int, rows: Int) {
+        tiles <= 1 ? (1, 1) : (2, (tiles + 1) / 2)
+    }
+    var grid: (columns: Int, rows: Int) { Self.grid(tiles: identity.tiles) }
+    /// Width over height.
+    var aspect: CGFloat { CGFloat(grid.columns) / CGFloat(grid.rows) }
 }
 
 /// Carries a result out of a background command.
@@ -153,16 +164,19 @@ extension SculptSession {
 
     // MARK: Unwrap
 
-    /// Unwraps level 0 into one tile, along the painted seams.
+    /// Unwraps level 0 into the chosen number of UDIM tiles, along the painted seams.
     func unwrap() {
         guard document != nil, !isBusy else { return }
-        runInBackground("Unwrapping…", command: "Unwrap, \(seamCount) seams") { doc in
+        let tiles = Int32(uvTiles)
+        runInBackground("Unwrapping…", command: "Unwrap, \(seamCount) seams, \(tiles) tiles") { doc in
             var options = cruth_unwrap_options_default()
-            options.tiles = 1
+            options.tiles = tiles
             return cruth_document_unwrap(doc, &options, nil)
         } then: {
             self.uvStepsSinceEntry += 1
-            if let stats = self.unwrapStats { self.flash("Unwrapped into \(stats.charts) charts") }
+            guard let stats = self.unwrapStats else { return }
+            self.flash(stats.tiles > 1 ? "Unwrapped into \(stats.charts) charts on \(stats.tiles) tiles"
+                                       : "Unwrapped into \(stats.charts) charts")
         }
     }
 
@@ -219,8 +233,14 @@ extension SculptSession {
     func exportBakedAsset(completion: @escaping (URL) -> Void) {
         guard let bake, !isBusy else { return }
         let size = bakeReport?.texture_size ?? 0
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Cruth Baked Asset \(size)px")
-        try? FileManager.default.removeItem(at: folder)
+        // The exporter stages its copy at tmp/<folder name> and refuses when something is
+        // already there (its own copy from an earlier export, or the source), so the
+        // source sits one level down and the old copy goes first.
+        let name = "Cruth Baked Asset \(size)px"
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("Baked Asset Export")
+        let folder = staging.appendingPathComponent(name)
+        try? FileManager.default.removeItem(at: staging)
+        try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent(name))
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
@@ -261,7 +281,8 @@ extension SculptSession {
             let stats = cruth_document_unwrap_stats(document)
             unwrapStats = stats
             identity = UVIdentity(generation: documentGeneration, corners: cruth_uv_corner_count(document),
-                                  charts: stats.charts, utilisation: stats.utilisation, stretch: stats.max_stretch,
+                                  charts: stats.charts, tiles: max(Int(stats.tiles), 1),
+                                  utilisation: stats.utilisation, stretch: stats.max_stretch,
                                   density: stats.texels_per_unit)
         } else {
             unwrapStats = nil
@@ -307,9 +328,13 @@ extension SculptSession {
             uvLayout = nil
             return report(status, "UV layout")
         }
+        let tiles = identity.tiles
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let thumbnail = Self.drawLayout(edges, side: 384, interior: 0.6, border: 1.6),
-                  let image = Self.drawLayout(edges, side: 1536, interior: 1, border: 3) else { return }
+            // Thumbnail labels are large for their cell: the thumbnail shows a 2 x 2 grid at 56 pt a tile.
+            guard let thumbnail = Self.drawLayout(edges, tiles: tiles, width: 384, interior: 0.6, border: 1.6,
+                                                  label: 0.15),
+                  let image = Self.drawLayout(edges, tiles: tiles, width: tiles > 1 ? 2048 : 1536, interior: 1,
+                                              border: 3, label: 0.06) else { return }
             DispatchQueue.main.async {
                 guard self.uvLayoutSerial == serial else { return }
                 self.uvLayout = UVLayout(identity: identity, thumbnail: thumbnail, image: image, segments: count)
@@ -317,29 +342,51 @@ extension SculptSession {
         }
     }
 
-    /// The 0..1 tile as a square picture, v = 1 at the top: interior edges thin
-    /// and muted, chart borders bold and bright.
-    private static func drawLayout(_ edges: [Float], side: Int, interior: CGFloat, border: CGFloat) -> CGImage? {
+    /// The UDIM tiles as square cells in UVLayout's grid, `width` pixels across,
+    /// v = 1 at the top of each: interior edges thin and muted, chart borders bold
+    /// and bright. Tile t holds u in [t, t + 1). With more than one tile, each cell
+    /// carries its UDIM number (1001 + t) in the top-left corner, `label` of the
+    /// cell high; one tile draws without it.
+    private static func drawLayout(_ edges: [Float], tiles: Int, width: Int, interior: CGFloat, border: CGFloat,
+                                   label: CGFloat) -> CGImage? {
+        let grid = UVLayout.grid(tiles: tiles)
+        let cellSide = width / grid.columns
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+              let context = CGContext(data: nil, width: cellSide * grid.columns, height: cellSide * grid.rows,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
-        let size = CGFloat(side)
-        let inset = size * 0.02
-        let scale = size - 2 * inset
-        context.setFillColor(CGColor(srgbRed: 0.09, green: 0.1, blue: 0.12, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: size, height: size))
-        context.setStrokeColor(CGColor(srgbRed: 0.45, green: 0.47, blue: 0.52, alpha: 1))
-        context.setLineWidth(max(1, border / 2))
-        context.stroke(CGRect(x: inset, y: inset, width: scale, height: scale))
+        let cell = CGFloat(cellSide)
+        let inset = cell * 0.02
+        let scale = cell - 2 * inset
+        // An empty grid slot (the fourth, with three tiles) stays darker than a tile.
+        context.setFillColor(CGColor(srgbRed: 0.05, green: 0.05, blue: 0.06, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: CGFloat(context.width), height: CGFloat(context.height)))
 
-        // CoreGraphics is y-up, so v maps straight onto y and v = 1 lands at the top.
+        // CoreGraphics is y-up, so v maps straight onto y and v = 1 lands at the top;
+        // grid row 0 is the top row.
+        func origin(_ tile: Int) -> CGPoint {
+            CGPoint(x: CGFloat(tile % grid.columns) * cell, y: CGFloat(grid.rows - 1 - tile / grid.columns) * cell)
+        }
+        for tile in 0..<tiles {
+            let o = origin(tile)
+            context.setFillColor(CGColor(srgbRed: 0.09, green: 0.1, blue: 0.12, alpha: 1))
+            context.fill(CGRect(x: o.x, y: o.y, width: cell, height: cell))
+            context.setStrokeColor(CGColor(srgbRed: 0.45, green: 0.47, blue: 0.52, alpha: 1))
+            context.setLineWidth(max(1, border / 2))
+            context.stroke(CGRect(x: o.x + inset, y: o.y + inset, width: scale, height: scale))
+        }
+
         let inner = CGMutablePath(), outer = CGMutablePath()
         let stride = Int(CRUTH_UV_EDGE_FLOATS)
         for i in Swift.stride(from: 0, to: edges.count - stride + 1, by: stride) {
             let path = edges[i + 4] > 0.5 ? outer : inner
-            path.move(to: CGPoint(x: inset + CGFloat(edges[i]) * scale, y: inset + CGFloat(edges[i + 1]) * scale))
-            path.addLine(to: CGPoint(x: inset + CGFloat(edges[i + 2]) * scale, y: inset + CGFloat(edges[i + 3]) * scale))
+            // Charts never span tiles, so an edge's midpoint names its tile.
+            let tile = min(max(Int(((edges[i] + edges[i + 2]) * 0.5).rounded(.down)), 0), tiles - 1)
+            let o = origin(tile)
+            let u0 = CGFloat(edges[i] - Float(tile)), u1 = CGFloat(edges[i + 2] - Float(tile))
+            path.move(to: CGPoint(x: o.x + inset + u0 * scale, y: o.y + inset + CGFloat(edges[i + 1]) * scale))
+            path.addLine(to: CGPoint(x: o.x + inset + u1 * scale, y: o.y + inset + CGFloat(edges[i + 3]) * scale))
         }
         context.setLineCap(.round)
         context.addPath(inner)
@@ -350,6 +397,30 @@ extension SculptSession {
         context.setStrokeColor(CGColor(srgbRed: 1, green: 0.85, blue: 0.3, alpha: 1))
         context.setLineWidth(border)
         context.strokePath()
+
+        if tiles > 1 {
+            let font = CTFontCreateUIFontForLanguage(.emphasizedSystem, cell * label, nil)
+            for tile in 0..<tiles {
+                let text = NSAttributedString(string: String(1001 + tile), attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): font as Any,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String):
+                        CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.95),
+                ])
+                let line = CTLineCreateWithAttributedString(text)
+                let bounds = CTLineGetImageBounds(line, context)
+                let o = origin(tile)
+                let pad = cell * label * 0.25
+                // A dark backdrop keeps the number readable over the charts.
+                let backdrop = CGRect(x: o.x + inset, y: o.y + cell - inset - bounds.height - 2 * pad,
+                                      width: bounds.width + 2 * pad, height: bounds.height + 2 * pad)
+                context.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.6))
+                context.addPath(CGPath(roundedRect: backdrop, cornerWidth: pad, cornerHeight: pad, transform: nil))
+                context.fillPath()
+                context.textPosition = CGPoint(x: backdrop.minX + pad - bounds.minX,
+                                               y: backdrop.minY + pad - bounds.minY)
+                CTLineDraw(line, context)
+            }
+        }
         return context.makeImage()
     }
 }

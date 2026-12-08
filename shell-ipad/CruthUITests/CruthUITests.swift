@@ -39,12 +39,12 @@ final class CruthUITests: XCTestCase {
     private func launchApp(autosaveDelay: TimeInterval? = nil, restoreConfirmDelay: TimeInterval? = nil) {
         app = XCUIApplication()
         // Pin the number format ("6,146"), the default (right-handed) layout, display,
-        // brush symmetry and falloff, and recording aids, so saved settings cannot leak in.
+        // brush symmetry and falloff, recording aids and UV tiles, so saved settings cannot leak in.
         app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-leftHanded", "NO",
                                 "-displayShading", "lit", "-displayWireframe", "NO",
                                 "-brushSymmetryX", "YES", "-brushSymmetryY", "NO", "-brushSymmetryZ", "NO",
                                 "-brushRadialCount", "1", "-brushRadialAxis", "1", "-brushFalloff", "smooth",
-                                "-showTouches", "NO", "-hideInterface", "NO",
+                                "-showTouches", "NO", "-hideInterface", "NO", "-uvTiles", "1",
                                 "-cruthAutosavePath", autosaveDirectory.path]
         if let autosaveDelay { app.launchArguments += ["-cruthAutosaveDelay", "\(autosaveDelay)"] }
         if let restoreConfirmDelay { app.launchArguments += ["-cruthRestoreConfirmDelay", "\(restoreConfirmDelay)"] }
@@ -824,24 +824,85 @@ final class CruthUITests: XCTestCase {
         XCTAssertTrue(checker.isSelected, "a seam edit dropped the checker")
     }
 
+    func testUVUnwrapIntoTwoTilesReportsAndDrawsBothTiles() {
+        _ = openUV()
+        let stats = app.staticTexts["unwrapStats"]
+        let layout = app.buttons["uvLayoutButton"]
+        XCTAssertTrue(app.segmentedControls["uvTilesPicker"].buttons["1"].isSelected, "the tiles pin did not apply")
+        XCTAssertGreaterThan(unwrapInUV(), 0)
+        XCTAssertFalse(stats.label.contains("tiles"), "one tile reported as several: \(stats.label)")
+        XCTAssertTrue(stats.label.contains("% of tile"), "unexpected stats: \(stats.label)")
+        waitFor(layout, "value == '1 tile'", timeout: 10, "the one-tile layout was never drawn")
+        let oneTile = pixels(of: layout)
+
+        selectTiles(2)
+        app.buttons["unwrapButton"].tap()
+        waitFor(stats, "label CONTAINS ' charts · 2 tiles'", timeout: 120,
+                "the stats do not report 2 tiles: \(stats.label) (message: \(statusMessage()))")
+        XCTAssertTrue(stats.label.contains("% per tile"), "unexpected stats: \(stats.label)")
+        waitFor(layout, "value == '2 tiles'", timeout: 10, "the two-tile layout was never drawn")
+        XCTAssertGreaterThan(difference(oneTile, pixels(of: layout)), 0.02,
+                             "the two-tile layout looks like the one-tile layout")
+
+        layout.tap()
+        let large = app.images["uvLayoutLarge"]
+        XCTAssertTrue(large.waitForExistence(timeout: 10), "the large layout did not open")
+        XCTAssertTrue(large.label.hasSuffix("on 2 tiles"), "unexpected layout label: \(large.label)")
+        // Two square tiles side by side.
+        XCTAssertEqual(large.frame.width / large.frame.height, 2, accuracy: 0.05, "the large layout is not two tiles wide")
+        app.buttons["uvLayoutDone"].tap()
+        waitFor(large, "exists == false", timeout: 10, "Done did not close the layout")
+    }
+
+    func testUVBakeIntoTwoTilesPreviewsAndExportsEveryTileThenOneTileAgain() {
+        addDetailLevelsAndRidges()
+        selectMode("UV")
+        waitFor(app.staticTexts["levelLabel"], "label == 'L0/2'", timeout: 30, "UV mode did not show level 0")
+        let stats = app.staticTexts["unwrapStats"]
+        let plain = viewportPixels()
+
+        selectTiles(2)
+        app.buttons["unwrapButton"].tap()
+        waitFor(stats, "label CONTAINS ' charts · 2 tiles'", timeout: 120,
+                "the unwrap did not use 2 tiles: \(stats.label) (message: \(statusMessage()))")
+        let report = bakeInUV(size: 1024)
+        XCTAssertTrue(report.label.hasPrefix("Baked 1024 px · 2 tiles"), "unexpected report: \(report.label)")
+        app.buttons["uvSurface.baked"].tap()
+        XCTAssertGreaterThan(waitForViewportChange(from: plain, threshold: 0.004), 0.004,
+                             "the two-tile baked preview looks like the plain low-poly")
+        let twoTiles = viewportPixels()
+
+        // Normal, height and AO for each tile, and the mesh.
+        app.buttons["exportBakedAssetButton"].tap()
+        waitFor(app.staticTexts["statusMessage"], "label == 'Wrote 7 files'", timeout: 60,
+                "the two-tile export did not write a set of maps per tile (message: \(statusMessage()))")
+        let cancel = app.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 15), "the exporter did not open")
+        cancel.tap()
+        waitFor(cancel, "exists == false", timeout: 10, "the exporter did not close")
+
+        // Back to one tile: the new unwrap drops the two-tile bake, and its own bake previews alike.
+        selectTiles(1)
+        app.buttons["unwrapButton"].tap()
+        waitFor(stats, "label CONTAINS ' charts' AND NOT (label CONTAINS 'tiles')", timeout: 120,
+                "the unwrap did not go back to one tile: \(stats.label)")
+        waitFor(app.buttons["uvSurface.baked"], "isEnabled == false", timeout: 10, "the old bake outlived its UVs")
+        let oneReport = bakeInUV(size: 1024)
+        XCTAssertTrue(oneReport.label.hasPrefix("Baked 1024 px · "), "unexpected report: \(oneReport.label)")
+        XCTAssertFalse(oneReport.label.contains("tiles"), "one tile baked as several: \(oneReport.label)")
+        app.buttons["uvSurface.baked"].tap()
+        XCTAssertGreaterThan(waitForViewportChange(from: plain, threshold: 0.004), 0.004,
+                             "the one-tile baked preview looks like the plain low-poly")
+        // The same sculpt previews the same on one tile or two; a tile sampled from the wrong
+        // slice would show other charts' detail.
+        let oneTile = viewportPixels()
+        let apart = difference(oneTile, twoTiles)
+        XCTAssertLessThan(apart, 0.004, "the two-tile preview differs from the one-tile preview by \(apart)")
+    }
+
     func testUVBakeOfDetailLevelsPreviewsTheSculptAndLeavingRestoresTheLevel() {
-        for _ in 0..<2 {
-            let before = statusCounts.label
-            app.buttons["topologyMenu"].tap()
-            let item = app.buttons["Subdivide (Add Level)"].firstMatch
-            XCTAssertTrue(item.waitForExistence(timeout: 10))
-            item.tap()
-            waitFor(statusCounts, "label != %@", before, timeout: 120, "Subdivide did not add a level")
-        }
+        addDetailLevelsAndRidges()
         let level = app.staticTexts["levelLabel"]
-        XCTAssertEqual(level.label, "L2/2")
-        setFingerSculpting(true)
-        // Three ridges, so the baked detail covers enough of the view to clear the bound below
-        // on every simulator size.
-        for dy in [0.42, 0.5, 0.58] {
-            drag(from: CGVector(dx: 0.42, dy: dy), to: CGVector(dx: 0.58, dy: dy))
-        }
-        waitFor(undoButton, "isEnabled == true", timeout: 10, "the strokes at the top level did not sculpt")
 
         selectMode("UV")
         waitFor(level, "label == 'L0/2'", timeout: 30, "UV mode did not show level 0")
@@ -941,9 +1002,14 @@ final class CruthUITests: XCTestCase {
     /// A region of the viewport (normalised, the centre by default) as a small
     /// RGBA thumbnail, so screenshots can be compared cheaply.
     private func viewportPixels(_ region: CGRect = CruthUITests.viewportCentre) -> [UInt8] {
+        pixels(of: viewport, region)
+    }
+
+    /// A region of an element's screenshot (normalised, all of it by default) as a small RGBA thumbnail.
+    private func pixels(of element: XCUIElement, _ region: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) -> [UInt8] {
         let side = 128
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
-        guard let image = viewport.screenshot().image.cgImage else { return pixels }
+        guard let image = element.screenshot().image.cgImage else { return pixels }
         let crop = CGRect(x: CGFloat(image.width) * region.minX, y: CGFloat(image.height) * region.minY,
                           width: CGFloat(image.width) * region.width, height: CGFloat(image.height) * region.height)
         guard let centre = image.cropping(to: crop.integral) else { return pixels }
@@ -1085,6 +1151,35 @@ final class CruthUITests: XCTestCase {
         waitFor(stats, "label CONTAINS ' charts'", timeout: 120,
                 "Unwrap reported no charts (message: \(statusMessage()))", file: file, line: line)
         return leadingNumber(stats)
+    }
+
+    /// Picks the UDIM tile count for the next unwrap.
+    private func selectTiles(_ tiles: Int, file: StaticString = #filePath, line: UInt = #line) {
+        let segment = app.segmentedControls["uvTilesPicker"].buttons["\(tiles)"]
+        XCTAssertTrue(segment.waitForExistence(timeout: 10), "no \(tiles) in the tiles picker", file: file, line: line)
+        segment.tap()
+        waitFor(segment, "isSelected == true", timeout: 5, "\(tiles) tiles not selected", file: file, line: line)
+    }
+
+    /// Two subdivision levels and three finger ridges at the top one, so a bake has detail
+    /// covering enough of the view to tell on every simulator size.
+    private func addDetailLevelsAndRidges(file: StaticString = #filePath, line: UInt = #line) {
+        for _ in 0..<2 {
+            let before = statusCounts.label
+            app.buttons["topologyMenu"].tap()
+            let item = app.buttons["Subdivide (Add Level)"].firstMatch
+            XCTAssertTrue(item.waitForExistence(timeout: 10), file: file, line: line)
+            item.tap()
+            waitFor(statusCounts, "label != %@", before, timeout: 120, "Subdivide did not add a level",
+                    file: file, line: line)
+        }
+        XCTAssertEqual(app.staticTexts["levelLabel"].label, "L2/2", file: file, line: line)
+        setFingerSculpting(true, file: file, line: line)
+        for dy in [0.42, 0.5, 0.58] {
+            drag(from: CGVector(dx: 0.42, dy: dy), to: CGVector(dx: 0.58, dy: dy))
+        }
+        waitFor(undoButton, "isEnabled == true", timeout: 10, "the strokes at the top level did not sculpt",
+                file: file, line: line)
     }
 
     /// Picks a texture size and bakes; returns the report line.
