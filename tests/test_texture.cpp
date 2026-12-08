@@ -302,6 +302,41 @@ TEST(curvature_of_a_sphere_is_one_over_r) {
     CHECK(encode_curvature(cav).pixels.empty());
 }
 
+// A fan of triangles around one interior vertex (index 0) at (0, 0, height); the ring lies in
+// the z = 0 plane at the given radii, evenly spaced, wound so +z is outward.
+static Mesh fan(float height, std::initializer_list<float> radii) {
+    Mesh m;
+    m.positions.push_back({0, 0, height});
+    const auto n = Index(radii.size());
+    Index i = 0;
+    for (float r : radii) {
+        const float t = 6.2831853f * float(i++) / float(n);
+        m.positions.push_back({r * std::cos(t), r * std::sin(t), 0});
+    }
+    for (Index j = 0; j < n; ++j) {
+        const std::array<Index, 3> face{0, 1 + j, 1 + (j + 1) % n};
+        m.add_face(face);
+    }
+    return m;
+}
+
+TEST(curvature_uses_mixed_areas_on_obtuse_triangles_and_reads_zero_on_borders) {
+    // Three triangles, each obtuse at the centre (116 degrees), so the centre takes half of each
+    // area: worked by hand, H = 20 / 29. Plain Voronoi areas would give 5 / 13.
+    const std::vector<float> at_centre = vertex_mean_curvature(fan(0.2f, {1, 1, 1}));
+    REQUIRE(at_centre.size() == 4);
+    CHECK_NEAR(at_centre[0], 20.0f / 29.0f, 1e-4f);
+    // The ring is an open border, where the estimate has half a neighbourhood: it reads flat.
+    for (std::size_t v = 1; v < at_centre.size(); ++v) CHECK_EQ(at_centre[v], 0.0f);
+
+    // Six triangles, each obtuse (100 degrees) at its near ring vertex, so the centre takes a
+    // quarter of each area: H = 14 / 17. Plain Voronoi areas would give 28 / 19.
+    const std::vector<float> elsewhere = vertex_mean_curvature(fan(0.5f, {1, 3, 1, 3, 1, 3}));
+    REQUIRE(elsewhere.size() == 7);
+    CHECK_NEAR(elsewhere[0], 14.0f / 17.0f, 1e-4f);
+    for (std::size_t v = 1; v < elsewhere.size(); ++v) CHECK_EQ(elsewhere[v], 0.0f);
+}
+
 TEST(curvature_of_a_flat_surface_is_zero) {
     UVSet uv;
     Mesh low = unit_quad(&uv, false);
@@ -380,6 +415,36 @@ TEST(bake_rejects_bad_input) {
     REQUIRE(uv.is_ok());
     CHECK(!bake(low, uv.value(), Mesh{}, maps).is_ok());
     CHECK(!bake(low, uv.value(), low, std::span<const BakeMap>{}).is_ok());
+}
+
+TEST(unwrap_never_uses_more_tiles_than_charts) {
+    // A flat plane is one chart: asked for three tiles it uses one, so no tile is empty.
+    Mesh plane = make_plane(8, 2.0f);
+    UnwrapOptions o;
+    o.tiles = 3;
+    UnwrapStats stats;
+    auto one = auto_unwrap(plane, o, &stats);
+    REQUIRE(one.is_ok());
+    CHECK_EQ(stats.charts, std::size_t(1));
+    CHECK_EQ(one.value().tiles, 1);
+    for (std::size_t f = 0; f < plane.face_count(); ++f) {
+        const float u = one.value().corner(plane, f, 0).x;
+        CHECK(u >= 0.0f && u <= 1.0f);
+    }
+
+    // A cube is six charts: four tiles all hold one.
+    Mesh cube = make_cube();
+    o.tiles = 4;
+    auto four = auto_unwrap(cube, o);
+    REQUIRE(four.is_ok());
+    CHECK_EQ(four.value().tiles, 4);
+    bool used[4] = {false, false, false, false};
+    for (std::size_t f = 0; f < cube.face_count(); ++f) {
+        const int tile = int(std::floor(four.value().corner(cube, f, 0).x));
+        REQUIRE(tile >= 0 && tile < 4);
+        used[tile] = true;
+    }
+    CHECK(used[0] && used[1] && used[2] && used[3]);
 }
 
 TEST(bake_clamps_tiles_whatever_the_uvs) {

@@ -50,7 +50,7 @@ struct UnwrapOptions {
     float max_chart_angle_degrees = 60.0f;  // normal cone half-angle per chart
     int resolution = 2048;                  // texture size per tile, for padding
     int padding_texels = 4;
-    int tiles = 1;                          // UDIM tiles to spread charts over
+    int tiles = 1;                          // UDIM tiles to spread charts over (at most one per chart)
 };
 
 struct UnwrapStats {

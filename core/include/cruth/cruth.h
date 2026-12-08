@@ -387,7 +387,8 @@ CruthStatus cruth_seam_copy_indices(const CruthDocument* doc, uint32_t* out, siz
 typedef struct CruthUnwrapOptions {
     int32_t resolution;            /* texture size per tile, for padding: 64..8192 */
     int32_t padding_texels;        /* 0..64 */
-    int32_t tiles;                 /* UDIM tiles: 1..4 */
+    int32_t tiles;                 /* UDIM tiles: 1..4; the unwrap uses fewer when there are fewer charts
+                                    * (CruthUnwrapStats.tiles says how many) */
     float max_chart_angle_degrees; /* normal cone half-angle per chart: 1..180 */
 } CruthUnwrapOptions;
 
