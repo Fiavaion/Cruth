@@ -58,6 +58,8 @@ struct GesturesView: View {
                          "through seam edits; earlier steps on another level wait until you leave UV mode.")
                     Text("Unwrap cuts the mesh along the seams into charts on one texture tile; the thumbnail shows " +
                          "the layout and opens it large. Checker shows the UVs on the model.")
+                    Text("Tiles spreads the charts over 2 to 4 UDIM tiles (1001, 1002, …) for more texture detail: " +
+                         "pick it before Unwrap. The bake makes one set of maps per tile and Export names them by tile.")
                     Text("Bake captures the most detailed level as normal, height and AO maps. A model with one " +
                          "level has nothing to capture: use Quad Remesh or Retopo with Keep Sculpt Detail first. " +
                          "Baked shows the maps on the low-poly, Plain shows it without them, and Export saves the " +

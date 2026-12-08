@@ -267,6 +267,7 @@ final class SculptSession: ObservableObject {
     private static let falloffKey = "brushFalloff"
     private static let showTouchesKey = "showTouches"
     private static let hideInterfaceKey = "hideInterface"
+    private static let uvTilesKey = "uvTiles"
     /// True while a long command runs off the main thread; input is ignored meanwhile.
     @Published private(set) var isBusy = false
     @Published private(set) var busyLabel = ""
@@ -318,6 +319,10 @@ final class SculptSession: ObservableObject {
     @Published var bakeHeight = true
     @Published var bakeAO = true
     @Published var bakeSize = 2048
+    /// UDIM tiles the next unwrap packs into (1...4), remembered between launches.
+    @Published var uvTiles = 1 {
+        didSet { if uvTiles != oldValue { remember(uvTiles, Self.uvTilesKey, "UV tiles") } }
+    }
     @Published var seamCount = 0
     @Published var seamSegments: [SIMD3<Float>] = []  // pairs of edge endpoints, level 0
     @Published var uvStale = false
@@ -354,6 +359,7 @@ final class SculptSession: ObservableObject {
         falloff = defaults.string(forKey: Self.falloffKey).flatMap(BrushFalloff.init(rawValue:)) ?? .smooth
         showTouches = defaults.bool(forKey: Self.showTouchesKey)
         hideInterface = defaults.bool(forKey: Self.hideInterfaceKey)
+        uvTiles = min(max(defaults.integer(forKey: Self.uvTilesKey), 1), 4)  // 0 when unset
         autosaveStore.prepare()
         if !restoreAutosave() { loadDefaultSphere() }
         memoryWarningObserver = NotificationCenter.default.addObserver(
