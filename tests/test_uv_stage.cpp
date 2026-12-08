@@ -492,8 +492,33 @@ TEST(c_api_uv_stage_round_trip) {
                           "uvstage_test_ao.1002.png"}) {
         CHECK(std::remove((std::string("./") + f).c_str()) == 0);
     }
+    CHECK_EQ(report.curvature_scale, 0.0f);  // not baked
     cruth_bake_destroy(bake);
     cruth_bake_destroy(nullptr);
+
+    // Curvature and cavity: opt-in bits, previews and PNGs; the next bit up is still unknown.
+    bo.maps = CRUTH_BAKE_MAP_CURVATURE | (1u << 6);
+    CHECK(cruth_document_bake(doc, &bo, &bake) == CRUTH_ERROR_INVALID_ARGUMENT);
+    bo.maps = CRUTH_BAKE_MAP_CURVATURE | CRUTH_BAKE_MAP_CAVITY;
+    REQUIRE(cruth_document_bake(doc, &bo, &bake) == CRUTH_OK);
+    const CruthBakeReport curv_report = cruth_bake_report(bake);
+    CHECK_EQ(curv_report.maps, bo.maps);
+    CHECK(curv_report.curvature_scale > 0);
+    CHECK(cruth_bake_copy_rgba8(bake, 1u << 6, 0, rgba.data(), rgba.size()) == CRUTH_ERROR_INVALID_ARGUMENT);
+    CHECK(cruth_bake_copy_rgba8(bake, CRUTH_BAKE_MAP_NORMAL, 0, rgba.data(), rgba.size()) == CRUTH_ERROR_INVALID_ARGUMENT);
+    for (uint32_t bit : {uint32_t(CRUTH_BAKE_MAP_CURVATURE), uint32_t(CRUTH_BAKE_MAP_CAVITY)}) {
+        REQUIRE(cruth_bake_copy_rgba8(bake, bit, 0, rgba.data(), rgba.size()) == CRUTH_OK);
+        int bright = 0;
+        for (std::size_t i = 0; i < rgba.size(); i += 4) bright += rgba[i] > 128 && rgba[i] == rgba[i + 2];
+        CHECK(bright > 64 * 64 / 4);  // a convex sphere: curvature above flat grey, cavity open white
+    }
+    REQUIRE(cruth_bake_export(bake, ".", "uvstage_curv", &files) == CRUTH_OK);
+    CHECK_EQ(files, 1u + 2u * 2u);
+    for (const char* f : {"uvstage_curv.obj", "uvstage_curv_curvature.1001.png", "uvstage_curv_curvature.1002.png",
+                          "uvstage_curv_cavity.1001.png", "uvstage_curv_cavity.1002.png"}) {
+        CHECK(std::remove((std::string("./") + f).c_str()) == 0);
+    }
+    cruth_bake_destroy(bake);
 
     // The C undo steps the UV history too.
     CHECK(cruth_undo(doc));

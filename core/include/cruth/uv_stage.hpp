@@ -54,9 +54,13 @@ inline constexpr std::size_t kUvSegmentFloats = 5;
 // border or mesh boundary appears once per side with border 1.
 std::vector<float> uv_layout_segments(const Mesh& mesh, const UVSet& uv);
 
-// 8-bit RGBA preview of a baked map. Normals: 0.5-biased RGB as stored. AO:
-// grey. Height and VDM: 0.5 + value / (2 * scale), with scale the largest
+// 8-bit RGBA preview of a baked map. Normals: 0.5-biased RGB as stored. AO and
+// cavity: grey. Height and VDM: 0.5 + value / (2 * scale), with scale the largest
 // |value| in the image (so 128 is zero offset); scale 0 gives flat 128.
+// Curvature: grey, 0.5 + H / (2 * map.scale), clamped (128 is flat), with
+// map.scale the bake's robust scale (99th percentile of |H|, see bake.hpp), so a
+// few spikes saturate instead of flattening the rest to grey; the largest |H|
+// in the image when map.scale is 0.
 std::vector<std::uint8_t> bake_preview_rgba8(const BakedMap& map);
 
 }  // namespace cruth
